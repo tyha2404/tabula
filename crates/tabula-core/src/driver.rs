@@ -35,6 +35,22 @@ pub trait Connection: Send + Sync {
     /// [`QueryEvent::Done`]. Dropping the stream stops fetching.
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream>;
 
+    /// Run a single statement with positional bind parameters (`$1..$n` for
+    /// PostgreSQL, `?` for MySQL and SQLite).
+    async fn execute_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        batch_size: usize,
+    ) -> Result<QueryStream> {
+        if params.is_empty() {
+            return self.execute(sql, batch_size).await;
+        }
+        Err(crate::Error::Unsupported(
+            "Parameterized execution is not supported by this driver".to_string(),
+        ))
+    }
+
     /// Handle that can cancel the statement currently running on this
     /// connection, from any task.
     fn cancel_handle(&self) -> Arc<dyn CancelHandle>;
@@ -46,6 +62,11 @@ pub trait Connection: Send + Sync {
     /// Every column of every table and view in `schema`, ordered by table
     /// then position (one round-trip, for the metadata cache).
     async fn list_columns(&self, schema: &str) -> Result<Vec<ColumnInfo>>;
+
+    /// Foreign key relationships defined on tables in `schema`.
+    async fn list_foreign_keys(&self, _schema: &str) -> Result<Vec<ForeignKeyInfo>> {
+        Ok(Vec::new())
+    }
 
     /// Schema that unqualified names resolve to (`current_schema()`,
     /// `DATABASE()`, `main`).
@@ -109,6 +130,23 @@ pub struct TableInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyRef {
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyInfo {
+    pub constraint_name: String,
+    pub source_table: String,
+    pub source_column: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub table: String,
     pub name: String,
@@ -116,6 +154,7 @@ pub struct ColumnInfo {
     pub type_name: String,
     pub nullable: bool,
     pub primary_key: bool,
+    pub foreign_key: Option<ForeignKeyRef>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

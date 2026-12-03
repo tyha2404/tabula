@@ -224,7 +224,44 @@ impl Connection for MySqlConnection {
                 type_name,
                 nullable: nullable.eq_ignore_ascii_case("YES"),
                 primary_key: key == "PRI",
+                foreign_key: None,
             })
+            .collect())
+    }
+
+    async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
+        let mut conn = self.conn.lock().await;
+        let rows: Vec<(String, String, String, String, String, String)> = conn
+            .exec(
+                "SELECT constraint_name, table_name, column_name,
+                        referenced_table_schema, referenced_table_name, referenced_column_name
+                 FROM information_schema.key_column_usage
+                 WHERE table_schema = ?
+                   AND referenced_table_name IS NOT NULL
+                 ORDER BY table_name, ordinal_position",
+                (schema,),
+            )
+            .await
+            .map_err(map_error)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(
+                    constraint_name,
+                    source_table,
+                    source_column,
+                    target_schema,
+                    target_table,
+                    target_column,
+                )| tabula_core::ForeignKeyInfo {
+                    constraint_name,
+                    source_table,
+                    source_column,
+                    target_schema,
+                    target_table,
+                    target_column,
+                },
+            )
             .collect())
     }
 

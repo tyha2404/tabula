@@ -1,0 +1,10 @@
+[package]
+name = "tabula-compare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tabula-core = { workspace = true }
+tabula-meta = { path = "../tabula-meta" }
+tabula-sql = { workspace = true }

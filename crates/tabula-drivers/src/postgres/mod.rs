@@ -215,6 +215,44 @@ impl Connection for PostgresConnection {
                 type_name: r.get(2),
                 nullable: r.get(3),
                 primary_key: r.get(4),
+                foreign_key: None,
+            })
+            .collect())
+    }
+
+    async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.conname,
+                        src_tbl.relname,
+                        src_col.attname,
+                        tgt_ns.nspname,
+                        tgt_tbl.relname,
+                        tgt_col.attname
+                 FROM pg_constraint c
+                 JOIN pg_class src_tbl ON src_tbl.oid = c.conrelid
+                 JOIN pg_namespace src_ns ON src_ns.oid = src_tbl.relnamespace
+                 JOIN pg_class tgt_tbl ON tgt_tbl.oid = c.confrelid
+                 JOIN pg_namespace tgt_ns ON tgt_ns.oid = tgt_tbl.relnamespace
+                 JOIN unnest(c.conkey, c.confkey) WITH ORDINALITY AS cols(src_attnum, tgt_attnum, ord) ON true
+                 JOIN pg_attribute src_col ON src_col.attrelid = c.conrelid AND src_col.attnum = cols.src_attnum
+                 JOIN pg_attribute tgt_col ON tgt_col.attrelid = c.confrelid AND tgt_col.attnum = cols.tgt_attnum
+                 WHERE c.contype = 'f' AND src_ns.nspname = $1
+                 ORDER BY src_tbl.relname, c.conname, cols.ord",
+                &[&schema],
+            )
+            .await
+            .map_err(map_error)?;
+        Ok(rows
+            .iter()
+            .map(|r| tabula_core::ForeignKeyInfo {
+                constraint_name: r.get(0),
+                source_table: r.get(1),
+                source_column: r.get(2),
+                target_schema: r.get(3),
+                target_table: r.get(4),
+                target_column: r.get(5),
             })
             .collect())
     }

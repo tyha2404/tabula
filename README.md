@@ -50,13 +50,31 @@ the grid fills while the query is still running.
 - Linux keychain: a Secret Service provider (GNOME Keyring or KWallet), normally already running
 - Docker (optional, for the test database)
 
-## Install (Linux)
+## Install
+
+### Quick install (Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/trung-pc/Tabula/main/scripts/install.sh | sh
+```
+
+### Debian / Ubuntu (`.deb`)
+
+```sh
+sudo apt install ./dist/tabula_*.deb
+```
+
+### From source (Cargo)
+
+```sh
+cargo install --path crates/tabula-app --locked
+```
+
+### Build release packages locally
 
 ```sh
 scripts/package.sh            # builds target/release and writes dist/
-# then either
-tar xzf dist/tabula-*-linux-*.tar.gz && ./tabula-*/install.sh    # into ~/.local
-sudo apt install ./dist/tabula_*.deb                             # system-wide
+sha256sum -c dist/SHA256SUMS  # verify release artifacts
 ```
 
 The packages contain the binary, a desktop entry and icons. Logs go to

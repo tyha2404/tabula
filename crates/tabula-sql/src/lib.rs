@@ -4,17 +4,41 @@
 //! These are deliberately forgiving: they never fail, and they work on
 //! half-typed SQL so the editor can use them on every keystroke.
 
+mod ai;
 mod analyze;
 mod complete;
+mod format;
+mod inspect;
 mod lexer;
+mod parser;
+mod query_builder;
+mod refactor;
+mod rewrite;
 mod split;
 
+pub use ai::{AiSqlValidation, build_schema_context, validate_generated_sql};
 pub use analyze::{Analysis, StatementKind, TxControl, analyze, editable_source, source_table};
 pub use complete::{
     Catalog, ColumnMeta, Completion, Item, ItemKind, Lookup, SchemaMeta, TableMeta, complete,
     complete_in, quote_if_needed,
 };
+pub use format::{CommaStyle, FormatOptions, KeywordCase, format_sql};
+pub use inspect::{Diagnostic, QuickFix, Severity, inspect};
 pub use lexer::{Lexer, Token, TokenKind};
+pub use parser::{
+    Clause, ClauseKind, ColumnRef, CteDef, ParamKind, ParamRef, ParsedStatement, SyntaxError,
+    TableRef, extract_params, parse_statement, rewrite_params_for_dialect,
+};
+pub use query_builder::{
+    AggregateFn, ConditionNode, JoinKind, LogicalOp, QbColumn, QbJoin, QbTable, QueryModel, SortDir,
+};
+pub use refactor::{
+    NavigationTarget, expand_star, qualify_columns, rename_alias_or_cte, resolve_target_at,
+};
+pub use rewrite::{
+    ColumnFilterSpec, FilterOp, SortDirection, SortSpec, build_count_query, build_table_query,
+    rewrite_query,
+};
 pub use split::{Statement, split, statement_at};
 
 /// SQL flavor, which changes quoting, comments and statement delimiters.

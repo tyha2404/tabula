@@ -14,17 +14,23 @@ pub enum Format {
     Csv,
     Tsv,
     Json,
+    JsonLines,
     SqlInsert,
     Markdown,
+    Xml,
+    Html,
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [
+    pub const ALL: [Format; 8] = [
         Format::Csv,
         Format::Tsv,
         Format::Json,
+        Format::JsonLines,
         Format::SqlInsert,
         Format::Markdown,
+        Format::Xml,
+        Format::Html,
     ];
 
     pub fn extension(self) -> &'static str {
@@ -32,8 +38,11 @@ impl Format {
             Format::Csv => "csv",
             Format::Tsv => "tsv",
             Format::Json => "json",
+            Format::JsonLines => "jsonl",
             Format::SqlInsert => "sql",
             Format::Markdown => "md",
+            Format::Xml => "xml",
+            Format::Html => "html",
         }
     }
 }
@@ -44,8 +53,11 @@ impl fmt::Display for Format {
             Format::Csv => "CSV",
             Format::Tsv => "TSV",
             Format::Json => "JSON",
+            Format::JsonLines => "JSON Lines",
             Format::SqlInsert => "SQL INSERT",
             Format::Markdown => "Markdown",
+            Format::Xml => "XML",
+            Format::Html => "HTML",
         })
     }
 }
@@ -85,8 +97,11 @@ pub fn write<'a, W: Write>(
         Format::Csv => write_delimited(out, columns, rows, options, b',', csv_field),
         Format::Tsv => write_delimited(out, columns, rows, options, b'\t', tsv_field),
         Format::Json => write_json(out, columns, rows),
+        Format::JsonLines => write_jsonl(out, columns, rows),
         Format::SqlInsert => write_inserts(out, columns, rows, options),
         Format::Markdown => write_markdown(out, columns, rows),
+        Format::Xml => write_xml(out, columns, rows),
+        Format::Html => write_html(out, columns, rows),
     }
 }
 
@@ -349,6 +364,105 @@ fn write_markdown<'a, W: Write>(
         n += 1;
     }
     Ok(n)
+}
+
+fn write_jsonl<'a>(
+    out: &mut dyn Write,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> io::Result<u64> {
+    let keys: Vec<String> = columns
+        .iter()
+        .map(|c| serde_json::to_string(&c.name).expect("strings serialize"))
+        .collect();
+    let mut count = 0u64;
+    for row in rows {
+        out.write_all(b"{")?;
+        for (i, v) in row.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            out.write_all(keys[i].as_bytes())?;
+            out.write_all(b":")?;
+            out.write_all(json_value(v).as_bytes())?;
+        }
+        out.write_all(b"}\n")?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn escape_xml(out: &mut dyn Write, s: &str) -> io::Result<()> {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.write_all(b"&amp;")?,
+            '<' => out.write_all(b"&lt;")?,
+            '>' => out.write_all(b"&gt;")?,
+            '"' => out.write_all(b"&quot;")?,
+            '\'' => out.write_all(b"&apos;")?,
+            _ => write!(out, "{ch}")?,
+        }
+    }
+    Ok(())
+}
+
+fn write_xml<'a>(
+    out: &mut dyn Write,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> io::Result<u64> {
+    out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")?;
+    let mut count = 0u64;
+    for row in rows {
+        out.write_all(b"  <row>\n")?;
+        for (i, col) in columns.iter().enumerate() {
+            out.write_all(b"    <")?;
+            escape_xml(out, &col.name)?;
+            match &row[i] {
+                Value::Null => out.write_all(b" null=\"true\"/>\n")?,
+                v => {
+                    out.write_all(b">")?;
+                    escape_xml(out, &v.to_string())?;
+                    out.write_all(b"</")?;
+                    escape_xml(out, &col.name)?;
+                    out.write_all(b">\n")?;
+                }
+            }
+        }
+        out.write_all(b"  </row>\n")?;
+        count += 1;
+    }
+    out.write_all(b"</rows>\n")?;
+    Ok(count)
+}
+
+fn write_html<'a>(
+    out: &mut dyn Write,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+) -> io::Result<u64> {
+    out.write_all(b"<table>\n  <thead><tr>")?;
+    for col in columns {
+        out.write_all(b"<th>")?;
+        escape_xml(out, &col.name)?;
+        out.write_all(b"</th>")?;
+    }
+    out.write_all(b"</tr></thead>\n  <tbody>\n")?;
+    let mut count = 0u64;
+    for row in rows {
+        out.write_all(b"    <tr>")?;
+        for v in row {
+            out.write_all(b"<td>")?;
+            if !matches!(v, Value::Null) {
+                escape_xml(out, &v.to_string())?;
+            }
+            out.write_all(b"</td>")?;
+        }
+        out.write_all(b"</tr>\n")?;
+        count += 1;
+    }
+    out.write_all(b"  </tbody>\n</table>\n")?;
+    Ok(count)
 }
 
 #[cfg(test)]

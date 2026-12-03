@@ -30,7 +30,8 @@ use crate::explorer::{Explorer, ExplorerEvent};
 use crate::history::{HistoryEvent, HistoryPanel, QueryHistory};
 use crate::settings::{self, SettingsEvent, SettingsPanel, settings};
 use crate::{
-    CancelQuery, CloseConsole, NewConsole, OpenSettings, RunScript, RunStatement, ShowHistory,
+    CancelQuery, CloseConsole, ExplainQuery, FormatSql, NewConsole, OpenSettings, RunScript,
+    RunStatement, ShowHistory,
 };
 
 /// The window size is saved this long after the last resize.
@@ -882,6 +883,16 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &CloseConsole, window, cx| {
                 this.close_console(this.active, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
+                this.active_console()
+                    .clone()
+                    .update(cx, |c, cx| c.format_sql(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                this.active_console()
+                    .clone()
+                    .update(cx, |c, cx| c.explain_statement(window, cx));
             }))
             .size_full()
             .bg(cx.theme().background)

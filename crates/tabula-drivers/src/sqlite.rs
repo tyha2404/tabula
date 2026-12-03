@@ -100,15 +100,25 @@ impl Connection for SqliteConnection {
     }
 
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream> {
+        self.execute_with_params(sql, &[], batch_size).await
+    }
+
+    async fn execute_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        batch_size: usize,
+    ) -> Result<QueryStream> {
         let conn = self.conn.clone();
         let sql = sql.to_owned();
+        let params = params.to_vec();
         let batch_size = batch_size.max(1);
         let (tx, rx) = mpsc::channel(2);
 
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             let result = match conn.lock() {
-                Ok(conn) => run_statement(&conn, &sql, batch_size, &tx, started),
+                Ok(conn) => run_statement(&conn, &sql, &params, batch_size, &tx, started),
                 Err(_) => Err(Error::Connect("connection poisoned".into())),
             };
             if let Err(e) = result {
@@ -157,12 +167,49 @@ impl Connection for SqliteConnection {
                         type_name: r.get(2)?,
                         nullable: r.get::<_, i64>(3)? == 0,
                         primary_key: r.get::<_, i64>(4)? > 0,
+                        foreign_key: None,
                     })
                 })
                 .map_err(map_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(map_error)?;
             Ok(columns)
+        })
+        .await
+    }
+
+    async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
+        let schema = schema.to_owned();
+        let schema_q = self.quote_ident(&schema);
+        self.with_conn(move |c| {
+            let sql = format!(
+                "SELECT t.name, fk.\"id\", fk.\"from\", fk.\"table\", fk.\"to\"
+                 FROM {schema_q}.pragma_table_list t
+                 JOIN pragma_foreign_key_list(t.name) fk
+                 WHERE t.schema = ?1 AND t.type IN ('table', 'view')
+                 ORDER BY t.name, fk.\"id\", fk.\"seq\""
+            );
+            let mut stmt = c.prepare(&sql).map_err(map_error)?;
+            let fks = stmt
+                .query_map([&schema], |r| {
+                    let source_table: String = r.get(0)?;
+                    let fk_id: i64 = r.get(1)?;
+                    let source_column: String = r.get(2)?;
+                    let target_table: String = r.get(3)?;
+                    let target_column: Option<String> = r.get(4)?;
+                    Ok(tabula_core::ForeignKeyInfo {
+                        constraint_name: format!("fk_{source_table}_{fk_id}"),
+                        source_table,
+                        source_column,
+                        target_schema: schema.clone(),
+                        target_table,
+                        target_column: target_column.unwrap_or_default(),
+                    })
+                })
+                .map_err(map_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_error)?;
+            Ok(fks)
         })
         .await
     }
@@ -203,14 +250,28 @@ impl Connection for SqliteConnection {
     }
 }
 
+fn to_rusqlite_value(v: &Value) -> rusqlite::types::Value {
+    match v {
+        Value::Null => rusqlite::types::Value::Null,
+        Value::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }),
+        Value::Int(i) => rusqlite::types::Value::Integer(*i),
+        Value::Float(f) => rusqlite::types::Value::Real(*f),
+        Value::Text(s) => rusqlite::types::Value::Text(s.clone()),
+        Value::Bytes(b) => rusqlite::types::Value::Blob(b.clone()),
+        other => rusqlite::types::Value::Text(other.to_string()),
+    }
+}
+
 fn run_statement(
     conn: &rusqlite::Connection,
     sql: &str,
+    params: &[Value],
     batch_size: usize,
     tx: &mpsc::Sender<Result<QueryEvent>>,
     started: Instant,
 ) -> Result<()> {
     let mut stmt = conn.prepare(sql).map_err(map_error)?;
+    let bound: Vec<rusqlite::types::Value> = params.iter().map(to_rusqlite_value).collect();
     let columns: Vec<Column> = stmt
         .columns()
         .map(|c| Column {
@@ -224,7 +285,9 @@ fn run_statement(
     }
 
     if column_count == 0 {
-        let changed = stmt.execute([]).map_err(map_error)?;
+        let changed = stmt
+            .execute(rusqlite::params_from_iter(bound.iter()))
+            .map_err(map_error)?;
         let _ = tx.blocking_send(Ok(QueryEvent::Done {
             rows_affected: Some(changed as u64),
             elapsed: started.elapsed(),
@@ -232,7 +295,9 @@ fn run_statement(
         return Ok(());
     }
 
-    let mut rows = stmt.query([]).map_err(map_error)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(bound.iter()))
+        .map_err(map_error)?;
     let mut batch: Vec<Row> = Vec::with_capacity(batch_size);
     let mut total: u64 = 0;
     let mut last_flush = Instant::now();

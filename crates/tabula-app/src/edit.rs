@@ -21,6 +21,8 @@ pub struct EditTarget {
     /// Result columns that form the primary key.
     pub key: Vec<usize>,
     pub dialect: Dialect,
+    /// When true, UPDATEs include original values of modified columns in WHERE.
+    pub optimistic: bool,
 }
 
 /// A cell value typed by the user: `None` is SQL NULL.
@@ -99,6 +101,7 @@ pub fn resolve_target(
         columns: mapped,
         key,
         dialect,
+        optimistic: false,
     })
 }
 
@@ -301,11 +304,28 @@ impl EditTarget {
                     .join(" AND ");
                 format!("SELECT {} FROM {table} WHERE {key}", self.select_list())
             });
+            let mut filter = self.key_filter(fetched);
+            if self.optimistic {
+                let extra: Vec<String> = cells
+                    .keys()
+                    .copied()
+                    .filter(|c| !self.key.contains(c))
+                    .map(|c| match &fetched[c] {
+                        Value::Null => format!("{} IS NULL", self.col(c)),
+                        v => format!(
+                            "{} = {}",
+                            self.col(c),
+                            tabula_export::sql_literal(v, self.dialect)
+                        ),
+                    })
+                    .collect();
+                if !extra.is_empty() {
+                    filter.push_str(" AND ");
+                    filter.push_str(&extra.join(" AND "));
+                }
+            }
             out.push(Change {
-                sql: format!(
-                    "UPDATE {table} SET {set} WHERE {}{returning}",
-                    self.key_filter(fetched)
-                ),
+                sql: format!("UPDATE {table} SET {set} WHERE {filter}{returning}"),
                 kind: ChangeKind::Update { row: r },
                 refetch,
             });
@@ -523,6 +543,7 @@ mod tests {
             columns: names(&["id", "name", "note"]),
             key: vec![0],
             dialect,
+            optimistic: false,
         }
     }
 
@@ -650,6 +671,7 @@ mod db_tests {
             columns: vec!["id".into(), "name".into(), "note".into()],
             key: vec![0],
             dialect,
+            optimistic: false,
         };
         let text = |s: &str| Value::Text(s.into());
 

@@ -38,6 +38,8 @@ gpui_kit::actions!(
         SubmitEdits,
         ShowHistory,
         OpenSettings,
+        FormatSql,
+        ExplainQuery,
         Quit
     ]
 );
@@ -127,6 +129,8 @@ fn main() {
                 KeyBinding::new(primary!("w"), CloseConsole, Some("Workspace")),
                 KeyBinding::new(primary!("alt-e"), ShowHistory, Some("Workspace")),
                 KeyBinding::new(primary!(","), OpenSettings, Some("Workspace")),
+                KeyBinding::new(primary!("alt-l"), FormatSql, Some("Workspace")),
+                KeyBinding::new(primary!("e"), ExplainQuery, Some("Workspace")),
                 KeyBinding::new(primary!("c"), CopySelection, Some("ResultGrid")),
                 KeyBinding::new("f2", EditCell, Some("ResultGrid")),
                 KeyBinding::new(primary!("s"), SubmitEdits, Some("ResultGrid")),

@@ -1,12 +1,15 @@
 //! Persistent application state: saved connections (TOML file), their
 //! passwords (OS keychain), console tabs, query history and settings.
 
+mod bookmarks;
 mod consoles;
 mod history;
 mod secrets;
 mod settings;
+mod snippets;
 mod store;
 
+pub use bookmarks::{BookmarkStore, QueryBookmark};
 pub use consoles::{SavedConsole, SavedConsoles};
 pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretStore};
@@ -14,6 +17,7 @@ pub use settings::{
     Appearance, EditorSettings, HistorySettings, QuerySettings, Settings, SshSettings, ThemeChoice,
     WindowState,
 };
+pub use snippets::{Snippet, SnippetStore};
 pub use store::{ConnectionStore, StoreError, new_id};
 
 use std::path::PathBuf;

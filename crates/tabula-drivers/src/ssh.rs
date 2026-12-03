@@ -416,6 +416,10 @@ impl Connection for Tunneled {
         self.inner.list_columns(schema).await
     }
 
+    async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
+        self.inner.list_foreign_keys(schema).await
+    }
+
     async fn current_schema(&self) -> Result<Option<String>> {
         self.inner.current_schema().await
     }

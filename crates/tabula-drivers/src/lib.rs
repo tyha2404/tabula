@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use tabula_core::{Driver, DriverKind};
 
+pub mod admin;
+pub mod explain;
+pub mod registry;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "postgres")]

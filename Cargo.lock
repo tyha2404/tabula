@@ -8007,6 +8007,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabula-compare"
+version = "0.1.0"
+dependencies = [
+ "tabula-core",
+ "tabula-meta",
+ "tabula-sql",
+]
+
+[[package]]
 name = "tabula-config"
 version = "0.1.0"
 dependencies = [
@@ -8032,6 +8041,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "url",
+]
+
+[[package]]
+name = "tabula-diagram"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabula-core",
+ "tabula-meta",
+ "tabula-sql",
 ]
 
 [[package]]
@@ -8069,8 +8088,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tabula-meta"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabula-sql",
+]
+
+[[package]]
+name = "tabula-report"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tabula-core",
+]
+
+[[package]]
 name = "tabula-sql"
 version = "0.1.0"
+
+[[package]]
+name = "tabula-transfer"
+version = "0.1.0"
+dependencies = [
+ "tabula-core",
+]
 
 [[package]]
 name = "taffy"

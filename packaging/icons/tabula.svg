@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <!-- Tabula: a data table on a tablet. Plain shapes only, so every renderer agrees. -->
-  <rect x="16" y="16" width="224" height="224" rx="48" ry="48" fill="#2559c4"/>
+  <rect x="16" y="16" width="224" height="224" rx="48" ry="48" fill="#1e293b"/>
   <rect x="52" y="60" width="152" height="136" rx="14" ry="14" fill="#ffffff"/>
-  <path d="M66 60 H190 A14 14 0 0 1 204 74 V94 H52 V74 A14 14 0 0 1 66 60 Z" fill="#ffd166"/>
-  <rect x="101" y="94" width="6" height="102" fill="#2559c4"/>
-  <rect x="149" y="94" width="6" height="102" fill="#2559c4"/>
-  <rect x="52" y="125" width="152" height="6" fill="#2559c4"/>
-  <rect x="52" y="159" width="152" height="6" fill="#2559c4"/>
+  <path d="M66 60 H190 A14 14 0 0 1 204 74 V94 H52 V74 A14 14 0 0 1 66 60 Z" fill="#cbd5e1"/>
+  <rect x="101" y="94" width="6" height="102" fill="#1e293b"/>
+  <rect x="149" y="94" width="6" height="102" fill="#1e293b"/>
+  <rect x="52" y="125" width="152" height="6" fill="#1e293b"/>
+  <rect x="52" y="159" width="152" height="6" fill="#1e293b"/>
 </svg>

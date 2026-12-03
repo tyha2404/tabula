@@ -141,13 +141,17 @@ impl ConsoleTab {
             cx.subscribe_in(
                 &results,
                 window,
-                |this, _, event: &ResultsEvent, window, cx| {
-                    let ResultsEvent::Submit {
+                |this, _, event: &ResultsEvent, window, cx| match event {
+                    ResultsEvent::Submit {
                         set_ix,
                         table,
                         changes,
-                    } = event;
-                    this.save_edits(*set_ix, table.clone(), changes.clone(), window, cx);
+                    } => {
+                        this.save_edits(*set_ix, table.clone(), changes.clone(), window, cx);
+                    }
+                    ResultsEvent::ReloadServer { set_ix: _, sql } => {
+                        this.run_sql(sql.clone(), window, cx);
+                    }
                 },
             ),
             cx.subscribe_in(
@@ -409,6 +413,44 @@ impl ConsoleTab {
         let text = self.text(cx);
         let statements = tabula_sql::split(&text, self.dialect());
         self.run_statements(statements, window, cx);
+    }
+
+    /// Format the selected SQL or the entire editor buffer.
+    pub fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.dialect();
+        let opts = tabula_sql::FormatOptions::default();
+        self.editor.update(cx, |e, cx| {
+            let text = e.value().to_string();
+            let sel = e.selected_range();
+            if sel.is_empty() {
+                let formatted = tabula_sql::format_sql(&text, dialect, &opts);
+                e.set_value(formatted, window, cx);
+            } else {
+                let formatted = tabula_sql::format_sql(&text[sel.clone()], dialect, &opts);
+                let mut updated = text;
+                updated.replace_range(sel, &formatted);
+                e.set_value(updated, window, cx);
+            }
+        });
+    }
+
+    /// Run EXPLAIN on the statement under the cursor.
+    pub fn explain_statement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.dialect();
+        let driver_kind = match dialect {
+            tabula_sql::Dialect::Postgres | tabula_sql::Dialect::Generic => {
+                tabula_core::DriverKind::Postgres
+            }
+            tabula_sql::Dialect::MySql => tabula_core::DriverKind::MySql,
+            tabula_sql::Dialect::Sqlite => tabula_core::DriverKind::Sqlite,
+        };
+        let editor = self.editor.read(cx);
+        let text = editor.value().to_string();
+        let cursor = editor.cursor();
+        if let Some(stmt) = tabula_sql::statement_at(&text, cursor, dialect) {
+            let explain = tabula_drivers::explain::explain_sql(&stmt.text, driver_kind, false);
+            self.run_sql(explain, window, cx);
+        }
     }
 
     /// Run SQL that does not come from the editor (e.g. "open table").

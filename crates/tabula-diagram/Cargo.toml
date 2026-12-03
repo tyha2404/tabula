@@ -1,0 +1,11 @@
+[package]
+name = "tabula-diagram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tabula-meta = { path = "../tabula-meta" }
+tabula-core = { path = "../tabula-core" }
+tabula-sql = { path = "../tabula-sql" }

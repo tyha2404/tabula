@@ -364,6 +364,9 @@ fn edit_menu(
     }))
     .item(item("Set NULL", |p, s, _, w, cx| p.set_null(s, w, cx)))
     .item(item("Add row", |p, s, _, w, cx| p.add_row(s, w, cx)))
+    .item(item("Duplicate row", |p, s, r, _, cx| {
+        p.duplicate_row(s, r, cx)
+    }))
     .item(item("Delete / restore row", |p, s, r, _, cx| {
         p.toggle_delete_row(s, r, cx)
     }))
@@ -406,6 +409,13 @@ struct ResultSet {
     summary: Option<SharedString>,
     /// The statement that produced the rows.
     sql: String,
+    /// Original query before server-side pagination/filter/sort wrapping.
+    base_sql: String,
+    server_mode: bool,
+    page: usize,
+    page_size: usize,
+    #[allow(dead_code)]
+    total_rows: Option<u64>,
     edit: Editability,
     _subscriptions: Vec<Subscription>,
 }
@@ -416,6 +426,12 @@ pub enum ResultsEvent {
         set_ix: usize,
         table: String,
         changes: Vec<Change>,
+    },
+    /// Reload a result set from the server with rewritten SQL (pagination/filter/sort).
+    ReloadServer {
+        #[allow(dead_code)]
+        set_ix: usize,
+        sql: String,
     },
 }
 
@@ -720,6 +736,11 @@ impl ResultsPanel {
             source_table: tabula_sql::source_table(&self.current_sql, self.dialect),
             summary: None,
             sql: self.current_sql.clone(),
+            base_sql: self.current_sql.clone(),
+            server_mode: false,
+            page: 0,
+            page_size: 500,
+            total_rows: None,
             edit: Editability::Loading,
             _subscriptions: subscriptions,
         });
@@ -1269,6 +1290,54 @@ impl ResultsPanel {
         self.start_edit(set_ix, row, 0, window, cx);
     }
 
+    fn duplicate_row(&mut self, set_ix: usize, row: usize, cx: &mut Context<Self>) {
+        if !self.can_edit(set_ix) {
+            return;
+        }
+        let pk_cols: Vec<usize> = match &self.sets[set_ix].edit {
+            Editability::Editable(target) => target.key.clone(),
+            _ => Vec::new(),
+        };
+        self.sets[set_ix].table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let columns = d.data.columns.len();
+            let values: Vec<Option<Option<String>>> = match d.row_ref(row) {
+                RowRef::Data(ix) => {
+                    let src = d.data.row(ix);
+                    (0..columns)
+                        .map(|c| {
+                            if pk_cols.contains(&c) {
+                                None
+                            } else if matches!(src[c], Value::Null) {
+                                Some(None)
+                            } else {
+                                Some(Some(crate::edit::edit_text(&src[c])))
+                            }
+                        })
+                        .collect()
+                }
+                RowRef::New(i) => match d.pending.inserts.get(i) {
+                    Some(src) => (0..columns)
+                        .map(|c| {
+                            if pk_cols.contains(&c) {
+                                None
+                            } else {
+                                src.get(c).cloned().flatten()
+                            }
+                        })
+                        .collect(),
+                    None => return,
+                },
+            };
+            d.pending.inserts.push(values);
+            let new_row = d.data.visible_len() + d.pending.inserts.len() - 1;
+            t.refresh(cx);
+            t.scroll_to_row(new_row, cx);
+            t.set_selected_cell(new_row, 0, cx);
+        });
+        cx.notify();
+    }
+
     fn toggle_delete_row(&mut self, set_ix: usize, row: usize, cx: &mut Context<Self>) {
         if !self.can_edit(set_ix) {
             return;
@@ -1564,6 +1633,43 @@ impl ResultsPanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(count),
             )
+            .child(
+                Button::new(("server-mode", set_ix))
+                    .small()
+                    .ghost()
+                    .label(if set.server_mode { "Server" } else { "Client" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_server_mode(set_ix, cx);
+                    })),
+            )
+            .when(set.server_mode, |el| {
+                let page = set.page;
+                el.child(
+                    Button::new(("prev-page", set_ix))
+                        .small()
+                        .ghost()
+                        .label("Prev")
+                        .disabled(page == 0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_page(set_ix, page.saturating_sub(1), cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Page {}", page + 1)),
+                )
+                .child(
+                    Button::new(("next-page", set_ix))
+                        .small()
+                        .ghost()
+                        .label("Next")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_page(set_ix, page + 1, cx);
+                        })),
+                )
+            })
             .child(div().flex_1())
             .child(self.render_edit_controls(set_ix, cx))
             .child(
@@ -1608,6 +1714,47 @@ impl ResultsPanel {
                         this.update_viewer(set_ix, window, cx);
                     })),
             )
+    }
+
+    fn toggle_server_mode(&mut self, set_ix: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.get_mut(set_ix) else {
+            return;
+        };
+        set.server_mode = !set.server_mode;
+        set.page = 0;
+        if set.server_mode {
+            let sql = tabula_sql::rewrite_query(
+                self.dialect,
+                &set.base_sql,
+                &[],
+                None,
+                Some(set.page_size),
+                Some(0),
+            );
+            cx.emit(ResultsEvent::ReloadServer { set_ix, sql });
+        }
+        cx.notify();
+    }
+
+    fn set_page(&mut self, set_ix: usize, page: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.get_mut(set_ix) else {
+            return;
+        };
+        if !set.server_mode {
+            return;
+        }
+        set.page = page;
+        let offset = page * set.page_size;
+        let sql = tabula_sql::rewrite_query(
+            self.dialect,
+            &set.base_sql,
+            &[],
+            None,
+            Some(set.page_size),
+            Some(offset),
+        );
+        cx.emit(ResultsEvent::ReloadServer { set_ix, sql });
+        cx.notify();
     }
 
     fn render_edit_controls(&self, set_ix: usize, cx: &mut Context<Self>) -> AnyElement {

@@ -282,7 +282,7 @@ impl ResultData {
         }
     }
 
-    fn row(&self, data_ix: usize) -> &Row {
+    pub(crate) fn row(&self, data_ix: usize) -> &Row {
         row_at(&self.batches, &self.starts, data_ix)
     }
 

@@ -9,8 +9,8 @@ mod value;
 
 pub use config::{ConnectionConfig, DriverKind, Environment, SshAuth, SshConfig, SslMode};
 pub use driver::{
-    CancelHandle, Column, ColumnInfo, Connection, Driver, QueryEvent, QueryStream, Row, TableInfo,
-    TableKind,
+    CancelHandle, Column, ColumnInfo, Connection, Driver, ForeignKeyInfo, ForeignKeyRef,
+    QueryEvent, QueryStream, Row, TableInfo, TableKind,
 };
 pub use error::{Error, QueryError, Result};
 pub use value::Value;
