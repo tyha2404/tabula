@@ -1,0 +1,105 @@
+//! Console tabs (title + SQL text) restored on the next start.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::StoreError;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConsole {
+    pub title: String,
+    pub text: String,
+    /// Database the console worked in, when not the connection's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// `schema.table` the console was opened for from the explorer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConsoles {
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub consoles: Vec<SavedConsole>,
+}
+
+impl SavedConsoles {
+    pub fn default_path() -> PathBuf {
+        crate::config_dir().join("consoles.toml")
+    }
+
+    /// Load saved consoles; a missing or unreadable file yields none (the
+    /// app must start even if this file is damaged).
+    pub fn load(path: &std::path::Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+                tracing::warn!("ignoring {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                tracing::warn!("cannot read {}: {e}", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// Write atomically (temp file + rename).
+    pub fn save(&self, path: &std::path::Path) -> Result<(), StoreError> {
+        let write_err = |source| StoreError::Write {
+            path: path.to_owned(),
+            source,
+        };
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(write_err)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| StoreError::Parse {
+            path: path.to_owned(),
+            message: e.to_string(),
+        })?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text).map_err(write_err)?;
+        crate::store::restrict_permissions(&tmp);
+        fs::rename(&tmp, path).map_err(write_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_damaged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("consoles.toml");
+        assert_eq!(SavedConsoles::load(&path), SavedConsoles::default());
+
+        let saved = SavedConsoles {
+            active: 1,
+            consoles: vec![
+                SavedConsole {
+                    title: "Console 1".into(),
+                    text: "SELECT 1;\n-- \"quoted\" ''' \n".into(),
+                    database: Some("analytics".into()),
+                    table: Some("public.orders".into()),
+                },
+                SavedConsole {
+                    title: "Report".into(),
+                    text: String::new(),
+                    database: None,
+                    table: None,
+                },
+            ],
+        };
+        saved.save(&path).unwrap();
+        assert_eq!(SavedConsoles::load(&path), saved);
+
+        fs::write(&path, "consoles = 3").unwrap();
+        assert_eq!(SavedConsoles::load(&path), SavedConsoles::default());
+    }
+}

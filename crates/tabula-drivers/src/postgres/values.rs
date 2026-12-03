@@ -1,0 +1,270 @@
+//! Decoding PostgreSQL binary-format values into [`Value`].
+
+use std::error::Error as StdError;
+use std::fmt::Write as _;
+
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use postgres_protocol::types as wire;
+use tabula_core::Value;
+use tokio_postgres::types::{FromSql, Kind, Type};
+
+type BoxError = Box<dyn StdError + Sync + Send>;
+
+/// Accepts any column type, so a single unknown type never fails a whole row.
+pub(crate) struct PgValue(pub Value);
+
+impl<'a> FromSql<'a> for PgValue {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, BoxError> {
+        decode(ty, raw).map(PgValue)
+    }
+
+    fn from_sql_null(_: &Type) -> Result<Self, BoxError> {
+        Ok(PgValue(Value::Null))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+// Built-in type OIDs (stable across PostgreSQL versions, see pg_type.dat).
+mod oid {
+    pub const BOOL: u32 = 16;
+    pub const BYTEA: u32 = 17;
+    pub const CHAR: u32 = 18;
+    pub const NAME: u32 = 19;
+    pub const INT8: u32 = 20;
+    pub const INT2: u32 = 21;
+    pub const INT4: u32 = 23;
+    pub const TEXT: u32 = 25;
+    pub const OID: u32 = 26;
+    pub const JSON: u32 = 114;
+    pub const XML: u32 = 142;
+    pub const FLOAT4: u32 = 700;
+    pub const FLOAT8: u32 = 701;
+    pub const UNKNOWN: u32 = 705;
+    pub const BPCHAR: u32 = 1042;
+    pub const VARCHAR: u32 = 1043;
+    pub const DATE: u32 = 1082;
+    pub const TIME: u32 = 1083;
+    pub const TIMESTAMP: u32 = 1114;
+    pub const TIMESTAMPTZ: u32 = 1184;
+    pub const INTERVAL: u32 = 1186;
+    pub const NUMERIC: u32 = 1700;
+    pub const UUID: u32 = 2950;
+    pub const JSONB: u32 = 3802;
+}
+
+fn decode(ty: &Type, raw: &[u8]) -> Result<Value, BoxError> {
+    let text =
+        |raw: &[u8]| -> Result<String, BoxError> { Ok(wire::text_from_sql(raw)?.to_owned()) };
+
+    Ok(match ty.oid() {
+        oid::BOOL => Value::Bool(wire::bool_from_sql(raw)?),
+        oid::INT2 => Value::Int(wire::int2_from_sql(raw)?.into()),
+        oid::INT4 => Value::Int(wire::int4_from_sql(raw)?.into()),
+        oid::INT8 => Value::Int(wire::int8_from_sql(raw)?),
+        oid::OID => Value::Int(wire::oid_from_sql(raw)?.into()),
+        oid::FLOAT4 => Value::Float(wire::float4_from_sql(raw)?.into()),
+        oid::FLOAT8 => Value::Float(wire::float8_from_sql(raw)?),
+        oid::NUMERIC => Value::Decimal(numeric_to_string(raw)?),
+        oid::TEXT | oid::VARCHAR | oid::BPCHAR | oid::NAME | oid::UNKNOWN | oid::XML => {
+            Value::Text(text(raw)?)
+        }
+        oid::CHAR => Value::Text(char::from(wire::char_from_sql(raw)? as u8).to_string()),
+        oid::JSON => Value::Json(text(raw)?),
+        oid::JSONB => match raw.split_first() {
+            Some((1, rest)) => Value::Json(text(rest)?),
+            _ => return Err("unsupported jsonb version".into()),
+        },
+        oid::UUID => Value::Text(uuid::Uuid::from_bytes(wire::uuid_from_sql(raw)?).to_string()),
+        oid::BYTEA => Value::Bytes(wire::bytea_from_sql(raw).to_vec()),
+        oid::DATE => Value::Text(match wire::date_from_sql(raw)? {
+            i32::MAX => "infinity".into(),
+            i32::MIN => "-infinity".into(),
+            _ => NaiveDate::from_sql(ty, raw)?.to_string(),
+        }),
+        oid::TIME => Value::Text(NaiveTime::from_sql(ty, raw)?.to_string()),
+        oid::TIMESTAMP => Value::Text(match wire::timestamp_from_sql(raw)? {
+            i64::MAX => "infinity".into(),
+            i64::MIN => "-infinity".into(),
+            _ => NaiveDateTime::from_sql(ty, raw)?.to_string(),
+        }),
+        oid::TIMESTAMPTZ => Value::Text(match wire::timestamp_from_sql(raw)? {
+            i64::MAX => "infinity".into(),
+            i64::MIN => "-infinity".into(),
+            _ => DateTime::<Utc>::from_sql(ty, raw)?
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S%.f%:z")
+                .to_string(),
+        }),
+        oid::INTERVAL => Value::Text(interval_to_string(raw)?),
+        _ => match ty.kind() {
+            Kind::Enum(_) => Value::Text(text(raw)?),
+            Kind::Domain(base) => return decode(base, raw),
+            _ => Value::Unsupported(ty.name().to_owned()),
+        },
+    })
+}
+
+/// Decode the binary `numeric` format into an exact decimal string.
+///
+/// Layout: ndigits, weight, sign, dscale (all 16-bit), then `ndigits`
+/// base-10000 digits. `weight` is the power of 10000 of the first digit.
+fn numeric_to_string(raw: &[u8]) -> Result<String, BoxError> {
+    let read = |at: usize| -> Result<i16, BoxError> {
+        raw.get(at..at + 2)
+            .map(|b| i16::from_be_bytes([b[0], b[1]]))
+            .ok_or_else(|| "truncated numeric".into())
+    };
+    let ndigits = read(0)? as usize;
+    let weight = i32::from(read(2)?);
+    let sign = read(4)? as u16;
+    let dscale = read(6)? as u16 as usize;
+
+    match sign {
+        0x0000 | 0x4000 => {}
+        0xC000 => return Ok("NaN".into()),
+        0xD000 => return Ok("Infinity".into()),
+        0xF000 => return Ok("-Infinity".into()),
+        _ => return Err("invalid numeric sign".into()),
+    }
+    let digit = |i: i32| -> Result<i16, BoxError> {
+        if i >= 0 && (i as usize) < ndigits {
+            read(8 + 2 * i as usize)
+        } else {
+            Ok(0)
+        }
+    };
+
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    if weight < 0 {
+        out.push('0');
+    } else {
+        for i in 0..=weight {
+            let d = digit(i)?;
+            if i == 0 {
+                write!(out, "{d}")?;
+            } else {
+                write!(out, "{d:04}")?;
+            }
+        }
+    }
+    if dscale > 0 {
+        let mut frac = String::with_capacity(dscale + 4);
+        let mut i = weight + 1;
+        while frac.len() < dscale {
+            write!(frac, "{:04}", digit(i)?)?;
+            i += 1;
+        }
+        frac.truncate(dscale);
+        out.push('.');
+        out.push_str(&frac);
+    }
+    Ok(out)
+}
+
+/// Format the binary `interval` (microseconds, days, months) like psql does.
+fn interval_to_string(raw: &[u8]) -> Result<String, BoxError> {
+    if raw.len() != 16 {
+        return Err("invalid interval".into());
+    }
+    let micros = i64::from_be_bytes(raw[0..8].try_into()?);
+    let days = i32::from_be_bytes(raw[8..12].try_into()?);
+    let months = i32::from_be_bytes(raw[12..16].try_into()?);
+
+    let mut parts = Vec::new();
+    let mut unit = |n: i32, singular: &str, plural: &str| {
+        if n != 0 {
+            parts.push(format!(
+                "{n} {}",
+                if n.abs() == 1 { singular } else { plural }
+            ));
+        }
+    };
+    unit(months / 12, "year", "years");
+    unit(months % 12, "mon", "mons");
+    unit(days, "day", "days");
+
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { "" };
+        let m = micros.unsigned_abs();
+        let (secs, frac) = (m / 1_000_000, m % 1_000_000);
+        let mut time = format!(
+            "{sign}{:02}:{:02}:{:02}",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        );
+        if frac != 0 {
+            let f = format!("{frac:06}");
+            time.push('.');
+            time.push_str(f.trim_end_matches('0'));
+        }
+        parts.push(time);
+    }
+    Ok(parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numeric(ndigits: i16, weight: i16, sign: u16, dscale: u16, digits: &[i16]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for x in [ndigits, weight, sign as i16, dscale as i16]
+            .into_iter()
+            .chain(digits.iter().copied())
+        {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn numeric_values() {
+        assert_eq!(
+            numeric_to_string(&numeric(3, 1, 0, 3, &[1, 2345, 6780])).unwrap(),
+            "12345.678"
+        );
+        assert_eq!(
+            numeric_to_string(&numeric(1, -1, 0x4000, 2, &[500])).unwrap(),
+            "-0.05"
+        );
+        assert_eq!(
+            numeric_to_string(&numeric(1, 2, 0, 0, &[7])).unwrap(),
+            "700000000"
+        );
+        assert_eq!(
+            numeric_to_string(&numeric(0, 0, 0, 2, &[])).unwrap(),
+            "0.00"
+        );
+        assert_eq!(
+            numeric_to_string(&numeric(0, 0, 0xC000, 0, &[])).unwrap(),
+            "NaN"
+        );
+    }
+
+    fn interval(micros: i64, days: i32, months: i32) -> Vec<u8> {
+        let mut v = micros.to_be_bytes().to_vec();
+        v.extend_from_slice(&days.to_be_bytes());
+        v.extend_from_slice(&months.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn interval_values() {
+        assert_eq!(interval_to_string(&interval(0, 0, 0)).unwrap(), "00:00:00");
+        assert_eq!(
+            interval_to_string(&interval(3_723_500_000, 2, 14)).unwrap(),
+            "1 year 2 mons 2 days 01:02:03.5"
+        );
+        assert_eq!(
+            interval_to_string(&interval(-60_000_000, 1, 0)).unwrap(),
+            "1 day -00:01:00"
+        );
+    }
+}

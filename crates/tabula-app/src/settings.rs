@@ -1,0 +1,423 @@
+//! Application settings: the global value read across the app, how it is
+//! applied (theme, fonts), and the "Settings" dialog.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::{
+    ActiveTheme as _, IndexPath, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex,
+};
+use gpui_kit::*;
+use tabula_config::{Settings, ThemeChoice};
+
+use crate::connection_manager::Choice;
+
+/// The settings in effect, as a GPUI global.
+pub struct AppSettings(pub Settings);
+
+impl Global for AppSettings {}
+
+/// Why `settings.toml` could not be read at startup (defaults are in use).
+pub struct SettingsLoadError(pub String);
+
+impl Global for SettingsLoadError {}
+
+/// The settings in effect (defaults before they are loaded).
+pub fn settings(cx: &App) -> &Settings {
+    static DEFAULT: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
+    cx.try_global::<AppSettings>()
+        .map(|s| &s.0)
+        .unwrap_or_else(|| DEFAULT.get_or_init(Settings::default))
+}
+
+/// Save the current settings off the UI thread.
+pub fn save_in_background(cx: &mut App) {
+    let current = settings(cx).clone();
+    cx.background_spawn(async move {
+        if let Err(e) = current.save(&Settings::default_path()) {
+            tracing::warn!("cannot save settings: {e}");
+        }
+    })
+    .detach();
+}
+
+/// Apply theme mode and fonts.
+pub fn apply_appearance(window: &mut Window, cx: &mut App) {
+    let appearance = settings(cx).appearance.clone();
+    let mode = match appearance.theme {
+        ThemeChoice::System => ThemeMode::from(window.appearance()),
+        ThemeChoice::Light => ThemeMode::Light,
+        ThemeChoice::Dark => ThemeMode::Dark,
+    };
+    if cx.theme().mode != mode {
+        Theme::change(mode, Some(window), cx);
+    }
+    Theme::update(cx, |theme| {
+        // The light theme's input border (also the border of unchecked
+        // checkboxes) is too faint to see; use a firmer gray.
+        if !mode.is_dark() {
+            theme.colors.input = hsla(220. / 360., 0.12, 0.72, 1.0);
+        }
+        theme.font_size = px(appearance.ui_font_size);
+        theme.mono_font_size = px(appearance.editor_font_size);
+        if !appearance.editor_font_family.is_empty() {
+            theme.mono_font_family = appearance.editor_font_family.clone().into();
+        }
+    });
+    window.refresh();
+}
+
+pub enum SettingsEvent {
+    /// New settings were saved and are in effect.
+    Changed,
+}
+
+enum Status {
+    None,
+    Ok(SharedString),
+    Error(SharedString),
+}
+
+/// Content of the "Settings" dialog.
+pub struct SettingsPanel {
+    theme: Entity<SelectState<Vec<Choice<ThemeChoice>>>>,
+    ui_font_size: Entity<InputState>,
+    editor_font_size: Entity<InputState>,
+    editor_font_family: Entity<InputState>,
+    open_table_limit: Entity<InputState>,
+    draft: Settings,
+    status: Status,
+}
+
+impl EventEmitter<SettingsEvent> for SettingsPanel {}
+
+impl SettingsPanel {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let theme = cx.new(|cx| {
+            let items = ThemeChoice::ALL
+                .iter()
+                .map(|t| Choice::new(*t, t.to_string()))
+                .collect();
+            SelectState::new(items, Some(IndexPath::new(0)), window, cx)
+        });
+        let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = placeholder.to_owned();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let mut this = Self {
+            theme,
+            ui_font_size: input("14", window, cx),
+            editor_font_size: input("13", window, cx),
+            editor_font_family: input("platform default", window, cx),
+            open_table_limit: input("500", window, cx),
+            draft: Settings::default(),
+            status: Status::None,
+        };
+        this.load(settings(cx).clone(), window, cx);
+        this
+    }
+
+    /// Fill the form with the settings in effect.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(settings(cx).clone(), window, cx);
+        self.status = Status::None;
+        cx.notify();
+    }
+
+    fn load(&mut self, s: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let set = |input: &Entity<InputState>, value: String, window: &mut Window, cx: &mut App| {
+            input.update(cx, |i, cx| i.set_value(value, window, cx));
+        };
+        set(
+            &self.ui_font_size,
+            fmt_num(s.appearance.ui_font_size),
+            window,
+            cx,
+        );
+        set(
+            &self.editor_font_size,
+            fmt_num(s.appearance.editor_font_size),
+            window,
+            cx,
+        );
+        set(
+            &self.editor_font_family,
+            s.appearance.editor_font_family.clone(),
+            window,
+            cx,
+        );
+        set(
+            &self.open_table_limit,
+            s.query.open_table_limit.to_string(),
+            window,
+            cx,
+        );
+        let ix = ThemeChoice::ALL
+            .iter()
+            .position(|t| *t == s.appearance.theme)
+            .map(IndexPath::new);
+        self.theme
+            .update(cx, |t, cx| t.set_selected_index(ix, window, cx));
+        self.draft = s;
+    }
+
+    /// Read the form into a full `Settings`.
+    fn collect(&self, cx: &App) -> Result<Settings, String> {
+        let text = |i: &Entity<InputState>| i.read(cx).value().trim().to_string();
+        let number = |i: &Entity<InputState>, what: &str| -> Result<f32, String> {
+            text(i)
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| format!("{what}: enter a number"))
+        };
+        let mut s = self.draft.clone();
+        s.appearance.theme = self
+            .theme
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default();
+        s.appearance.ui_font_size = number(&self.ui_font_size, "UI font size")?;
+        s.appearance.editor_font_size = number(&self.editor_font_size, "Editor font size")?;
+        s.appearance.editor_font_family = text(&self.editor_font_family);
+        s.query.open_table_limit = text(&self.open_table_limit)
+            .parse()
+            .map_err(|_| "Open table limit: enter a whole number".to_string())?;
+        // Keep the window size recorded since the dialog opened.
+        s.window = settings(cx).window;
+        Ok(s.sanitized())
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.collect(cx) {
+            Ok(new) => {
+                cx.set_global(AppSettings(new.clone()));
+                save_in_background(cx);
+                apply_appearance(window, cx);
+                self.load(new, window, cx);
+                self.status = Status::Ok("Saved".into());
+                cx.emit(SettingsEvent::Changed);
+            }
+            Err(e) => self.status = Status::Error(e.into()),
+        }
+        cx.notify();
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let defaults = Settings {
+            window: settings(cx).window,
+            ..Settings::default()
+        };
+        self.load(defaults, window, cx);
+        self.status = Status::Ok("Defaults loaded — press Save to apply".into());
+        cx.notify();
+    }
+
+    fn checkbox(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        update: fn(&mut Settings, bool),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        Checkbox::new(id)
+            .small()
+            .label(label)
+            .checked(checked)
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                update(&mut this.draft, *checked);
+                cx.notify();
+            }))
+    }
+}
+
+fn fmt_num(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        v.to_string()
+    }
+}
+
+impl Render for SettingsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let d = self.draft.clone();
+        let section = |title: &'static str| {
+            div()
+                .pt_2()
+                .text_xs()
+                .font_semibold()
+                .text_color(muted)
+                .child(title)
+        };
+        let field = |label: &'static str, control: AnyElement| {
+            h_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(control))
+        };
+        let (status, color) = match &self.status {
+            Status::None => (SharedString::default(), muted),
+            Status::Ok(t) => (t.clone(), cx.theme().success),
+            Status::Error(t) => (t.clone(), cx.theme().danger),
+        };
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                v_flex()
+                    .id("settings-form")
+                    .h(px(500.))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .pr_2()
+                    .child(section("APPEARANCE"))
+                    .child(field(
+                        "Theme",
+                        Select::new(&self.theme).small().into_any_element(),
+                    ))
+                    .child(field(
+                        "UI font size",
+                        div()
+                            .w(px(100.))
+                            .child(Input::new(&self.ui_font_size).small())
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "Editor font size",
+                        div()
+                            .w(px(100.))
+                            .child(Input::new(&self.editor_font_size).small())
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "Editor font",
+                        Input::new(&self.editor_font_family)
+                            .small()
+                            .into_any_element(),
+                    ))
+                    .child(section("EDITOR"))
+                    .child(field(
+                        "",
+                        v_flex()
+                            .gap_1()
+                            .child(self.checkbox(
+                                "line-numbers",
+                                "Show line numbers",
+                                d.editor.line_numbers,
+                                |s, v| s.editor.line_numbers = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "soft-wrap",
+                                "Wrap long lines",
+                                d.editor.soft_wrap,
+                                |s, v| s.editor.soft_wrap = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "auto-complete",
+                                "Show completions while typing (Ctrl+Space always works)",
+                                d.editor.auto_complete,
+                                |s, v| s.editor.auto_complete = v,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(section("QUERIES"))
+                    .child(field(
+                        "Open table limit",
+                        div()
+                            .w(px(100.))
+                            .child(Input::new(&self.open_table_limit).small())
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "",
+                        v_flex()
+                            .gap_1()
+                            .child(self.checkbox(
+                                "confirm-dangerous",
+                                "Confirm UPDATE/DELETE without WHERE, DROP, TRUNCATE",
+                                d.query.confirm_dangerous,
+                                |s, v| s.query.confirm_dangerous = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "confirm-production",
+                                "Confirm every write on Production connections",
+                                d.query.confirm_production_writes,
+                                |s, v| s.query.confirm_production_writes = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "manual-tx",
+                                "New consoles use manual transactions",
+                                d.query.manual_transactions,
+                                |s, v| s.query.manual_transactions = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "history",
+                                "Record executed statements in Query History",
+                                d.history.enabled,
+                                |s, v| s.history.enabled = v,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(section("SSH"))
+                    .child(field(
+                        "",
+                        self.checkbox(
+                            "trust-new-hosts",
+                            "Trust and remember SSH hosts seen for the first time",
+                            d.ssh.trust_new_hosts,
+                            |s, v| s.ssh.trust_new_hosts = v,
+                            cx,
+                        )
+                        .into_any_element(),
+                    ))
+                    .child(section("ABOUT"))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "Tabula {} · settings in {}",
+                        env!("CARGO_PKG_VERSION"),
+                        tabula_config::config_dir().display()
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().text_sm().text_color(color).child(status))
+                    .child(
+                        Button::new("reset-settings")
+                            .small()
+                            .ghost()
+                            .label("Reset to defaults")
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                    )
+                    .child(
+                        Button::new("save-settings")
+                            .small()
+                            .primary()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                    ),
+            )
+    }
+}

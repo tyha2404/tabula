@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Tabula
+GenericName=Database IDE
+Comment=Query and manage PostgreSQL, MySQL and SQLite databases
+Exec=tabula
+Icon=tabula
+Terminal=false
+Categories=Development;Database;IDE;
+Keywords=sql;database;postgres;postgresql;mysql;mariadb;sqlite;query;
+StartupWMClass=tabula
+StartupNotify=true

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+tabula-core = { path = "crates/tabula-core" }
+tabula-drivers = { path = "crates/tabula-drivers" }
+tabula-config = { path = "crates/tabula-config" }
+tabula-sql = { path = "crates/tabula-sql" }
+tabula-export = { path = "crates/tabula-export" }
+
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.dev]
+# GPUI is very slow in pure debug builds; optimize dependencies only.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

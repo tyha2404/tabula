@@ -1,0 +1,8 @@
+[package]
+name = "tabula-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQL text utilities for Tabula: lexing, statement splitting, classification"
+
+[dependencies]

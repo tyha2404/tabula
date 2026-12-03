@@ -1,0 +1,48 @@
+[package]
+name = "tabula-drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Database drivers for Tabula"
+
+[features]
+default = ["postgres", "mysql", "sqlite", "ssh"]
+postgres = ["dep:tokio-postgres", "dep:postgres-protocol", "dep:tokio-postgres-rustls", "tls"]
+mysql = ["dep:mysql_async"]
+sqlite = ["dep:rusqlite"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
+ssh = ["dep:russh", "dep:dirs"]
+
+[dependencies]
+tabula-core.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+chrono = "0.4"
+serde_json = "1"
+uuid = "1"
+
+# PostgreSQL
+tokio-postgres = { version = "0.7", optional = true, features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+postgres-protocol = { version = "0.6", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true, features = ["ring"] }
+
+# TLS
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = { version = "0.8", optional = true }
+webpki-roots = { version = "1", optional = true }
+
+# MySQL / MariaDB
+mysql_async = { version = "0.37", optional = true, default-features = false, features = ["default-rustls-ring"] }
+
+# SSH tunnels (pure Rust, ring crypto)
+russh = { version = "0.65", optional = true, default-features = false, features = ["ring", "rsa", "flate2"] }
+dirs = { version = "7", optional = true }
+
+# SQLite (bundles the SQLite C library)
+rusqlite = { version = "0.43", optional = true, features = ["bundled", "column_decltype"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = "3"

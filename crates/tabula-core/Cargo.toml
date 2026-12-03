@@ -1,0 +1,16 @@
+[package]
+name = "tabula-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core types and the Driver abstraction for Tabula"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+url = "2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

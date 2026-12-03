@@ -1,0 +1,31 @@
+[package]
+name = "tabula-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tabula desktop application"
+
+[[bin]]
+name = "tabula"
+path = "src/main.rs"
+
+[dependencies]
+tabula-core.workspace = true
+tabula-drivers.workspace = true
+tabula-config.workspace = true
+tabula-sql.workspace = true
+tabula-export.workspace = true
+dirs = "7"
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+lsp-types = { version = "0.97", features = ["proposed"] }
+anyhow.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+gpui-kit = { version = "0.12", features = ["tree-sitter-sql"] }
+
+[dev-dependencies]
+tempfile = "3"
