@@ -15,8 +15,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tabula_ai::{AiConfig, AiContext, AiError, Answer, Task as AiTask};
-use tabula_config::{KeyringSecrets, SecretStore};
+use tabula_ai::{AiConfig, AiContext, AiError, AiProvider, Answer, Task as AiTask};
+use tabula_config::{AiProviderChoice, KeyringSecrets, SecretStore};
 use tabula_core::{Environment, Error};
 use tabula_sql::Dialect;
 
@@ -24,26 +24,37 @@ use crate::connection_manager::Choice;
 use crate::settings::settings;
 use crate::tools::{ToolContext, ToolEvent};
 
-/// Keychain entry of the Claude API key.
-const KEY_ID: &str = "ai:anthropic";
+pub fn provider_from_choice(choice: AiProviderChoice) -> AiProvider {
+    match choice {
+        AiProviderChoice::Anthropic => AiProvider::Anthropic,
+        AiProviderChoice::Google => AiProvider::Google,
+        AiProviderChoice::Openai => AiProvider::OpenAi,
+    }
+}
 
-/// The API key: keychain first, then `ANTHROPIC_API_KEY`. Blocking.
-pub fn stored_key() -> Option<String> {
+/// The API key for `provider`: keychain first, then provider env vars. Blocking.
+pub fn stored_key(provider: AiProvider) -> Option<String> {
     KeyringSecrets::new()
-        .get(KEY_ID)
+        .get(provider.keychain_id())
         .ok()
         .flatten()
-        .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+        .or_else(|| {
+            provider
+                .env_vars()
+                .iter()
+                .find_map(|var| std::env::var(var).ok())
+        })
         .filter(|k| !k.trim().is_empty())
 }
 
-/// Save the key (empty: delete it). Blocking.
-pub fn store_key(key: &str) -> Result<(), String> {
+/// Save the key for `provider` (empty: delete it). Blocking.
+pub fn store_key(provider: AiProvider, key: &str) -> Result<(), String> {
     let store = KeyringSecrets::new();
+    let id = provider.keychain_id();
     if key.is_empty() {
-        store.delete(KEY_ID)
+        store.delete(id)
     } else {
-        store.set(KEY_ID, key)
+        store.set(id, key)
     }
 }
 
@@ -169,13 +180,24 @@ impl AiPanel {
 
     fn config(&self, cx: &App) -> AiConfig {
         let s = &settings(cx).ai;
+        let provider = provider_from_choice(s.provider);
+        let model = if s.model.trim().is_empty() {
+            provider.default_model().to_owned()
+        } else {
+            s.model.clone()
+        };
+        let base_url = std::env::var("TABULA_AI_BASE_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| (!s.base_url.trim().is_empty()).then(|| s.base_url.clone()))
+            .unwrap_or_else(|| provider.default_base_url().to_owned());
         AiConfig {
             enabled: s.enabled,
+            provider,
             api_key: None, // read off the UI thread when sending
-            model: s.model.clone(),
+            model,
             effort: s.effort.clone(),
-            base_url: std::env::var("TABULA_AI_BASE_URL")
-                .unwrap_or_else(|_| tabula_ai::DEFAULT_BASE_URL.into()),
+            base_url,
             allow_production: s.allow_production,
         }
     }
@@ -256,9 +278,10 @@ impl AiPanel {
         self.state = State::Running;
         cx.notify();
 
+        let provider = config.provider;
         let (tx, mut rx) = mpsc::unbounded::<String>();
         let request = crate::runtime::run(async move {
-            config.api_key = tokio::task::spawn_blocking(stored_key)
+            config.api_key = tokio::task::spawn_blocking(move || stored_key(provider))
                 .await
                 .map_err(|e| Error::Connect(e.to_string()))?;
             let task = Arc::new(task);
@@ -473,7 +496,9 @@ impl Render for AiPanel {
                             Button::new("ai-insert")
                                 .small()
                                 .label("Insert into console")
-                                .on_click(cx.listener(|this, _, _, cx| this.send_to_console(false, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.send_to_console(false, cx)),
+                                ),
                         )
                         .child(
                             Button::new("ai-run")
@@ -484,7 +509,9 @@ impl Render for AiPanel {
                                 } else {
                                     "Insert and run — the usual confirmation still applies"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| this.send_to_console(true, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.send_to_console(true, cx)),
+                                ),
                         ),
                 )
                 .child(

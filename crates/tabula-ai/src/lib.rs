@@ -25,17 +25,87 @@ pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// Faster, cheaper model offered in Settings.
 pub const FAST_MODEL: &str = "claude-haiku-5-5";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub const GOOGLE_DEFAULT_MODEL: &str = "gemini-2.5-flash";
+pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub const OPENAI_DEFAULT_MODEL: &str = "gpt-4o";
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com";
 const API_VERSION: &str = "2026-10-21";
 /// Re-run a declined request on a fallback model chosen by the server.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const MAX_TOKENS: u32 = 16_000;
 
+/// Supported LLM API providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiProvider {
+    #[default]
+    Anthropic,
+    Google,
+    OpenAi,
+}
+
+impl AiProvider {
+    pub const ALL: [AiProvider; 3] = [
+        AiProvider::Anthropic,
+        AiProvider::Google,
+        AiProvider::OpenAi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiProvider::Anthropic => "Claude (Anthropic)",
+            AiProvider::Google => "Gemini (Google AI Studio)",
+            AiProvider::OpenAi => "OpenAI / Compatible",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            AiProvider::Anthropic => DEFAULT_MODEL,
+            AiProvider::Google => GOOGLE_DEFAULT_MODEL,
+            AiProvider::OpenAi => OPENAI_DEFAULT_MODEL,
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            AiProvider::Anthropic => DEFAULT_BASE_URL,
+            AiProvider::Google => GOOGLE_DEFAULT_BASE_URL,
+            AiProvider::OpenAi => OPENAI_DEFAULT_BASE_URL,
+        }
+    }
+
+    pub fn keychain_id(self) -> &'static str {
+        match self {
+            AiProvider::Anthropic => "ai:anthropic",
+            AiProvider::Google => "ai:google",
+            AiProvider::OpenAi => "ai:openai",
+        }
+    }
+
+    pub fn env_vars(self) -> &'static [&'static str] {
+        match self {
+            AiProvider::Anthropic => &["ANTHROPIC_API_KEY"],
+            AiProvider::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            AiProvider::OpenAi => &["OPENAI_API_KEY"],
+        }
+    }
+
+    pub fn key_placeholder(self) -> &'static str {
+        match self {
+            AiProvider::Anthropic => "sk-ant-…  (stored in the system keychain)",
+            AiProvider::Google => "AIza…  (stored in the system keychain)",
+            AiProvider::OpenAi => "sk-…  (stored in the system keychain)",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiConfig {
     pub enabled: bool,
+    pub provider: AiProvider,
     pub api_key: Option<String>,
     pub model: String,
-    /// `low` | `medium` | `high` — thinking depth and token spend.
+    /// `low` | `medium` | `high` — thinking depth and token spend (Anthropic).
     pub effort: String,
     pub base_url: String,
     /// Allow requests from connections marked Production.
@@ -46,6 +116,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: AiProvider::Anthropic,
             api_key: None,
             model: DEFAULT_MODEL.into(),
             effort: "medium".into(),
@@ -76,15 +147,15 @@ impl fmt::Display for AiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AiError::Disabled => write!(f, "the AI assistant is turned off in Settings"),
-            AiError::MissingKey => write!(f, "no Claude API key — add one in Settings → AI"),
+            AiError::MissingKey => write!(f, "no API key — add one in Settings → AI"),
             AiError::ProductionBlocked => write!(
                 f,
                 "this is a Production connection; allow AI for Production in Settings → AI"
             ),
-            AiError::Http { status, message } => write!(f, "Claude API error {status}: {message}"),
-            AiError::Network(e) => write!(f, "cannot reach the Claude API: {e}"),
+            AiError::Http { status, message } => write!(f, "AI API error {status}: {message}"),
+            AiError::Network(e) => write!(f, "cannot reach the AI API: {e}"),
             AiError::Refused(why) => write!(f, "the model declined the request{why}"),
-            AiError::Protocol(e) => write!(f, "unexpected reply from the Claude API: {e}"),
+            AiError::Protocol(e) => write!(f, "unexpected reply from the AI API: {e}"),
         }
     }
 }
@@ -194,18 +265,38 @@ pub fn build_prompt(task: &Task, ctx: &AiContext) -> Prompt {
     Prompt { system, user }
 }
 
-/// JSON body of the Messages request.
+/// JSON body of the request for the configured provider.
 pub fn request_body(cfg: &AiConfig, prompt: &Prompt) -> Json {
-    json!({
-        "model": cfg.model,
-        "max_tokens": MAX_TOKENS,
-        "stream": true,
-        "system": prompt.system,
-        "messages": [{ "role": "user", "content": prompt.user }],
-        "thinking": { "type": "adaptive" },
-        "output_config": { "effort": cfg.effort },
-        "fallbacks": "default",
-    })
+    let model = if cfg.model.trim().is_empty() {
+        cfg.provider.default_model()
+    } else {
+        cfg.model.trim()
+    };
+    match cfg.provider {
+        AiProvider::Anthropic => json!({
+            "model": model,
+            "max_tokens": MAX_TOKENS,
+            "stream": true,
+            "system": prompt.system,
+            "messages": [{ "role": "user", "content": prompt.user }],
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": cfg.effort },
+            "fallbacks": "default",
+        }),
+        AiProvider::Google => json!({
+            "system_instruction": { "parts": [{ "text": prompt.system }] },
+            "contents": [{ "role": "user", "parts": [{ "text": prompt.user }] }],
+            "generationConfig": { "maxOutputTokens": MAX_TOKENS },
+        }),
+        AiProvider::OpenAi => json!({
+            "model": model,
+            "stream": true,
+            "messages": [
+                { "role": "system", "content": prompt.system },
+                { "role": "user", "content": prompt.user }
+            ],
+        }),
+    }
 }
 
 /// The final answer.
@@ -245,15 +336,38 @@ pub async fn ask(
 ) -> Result<Answer, AiError> {
     let key = check_allowed(cfg, ctx)?;
     let prompt = build_prompt(task, ctx);
-    let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
+    let base = if cfg.base_url.trim().is_empty() {
+        cfg.provider.default_base_url()
+    } else {
+        cfg.base_url.trim()
+    }
+    .trim_end_matches('/');
+    let model = if cfg.model.trim().is_empty() {
+        cfg.provider.default_model()
+    } else {
+        cfg.model.trim()
+    };
+
     // reqwest is built without its own provider: use ring, like the drivers.
     // Fails harmlessly when a provider is already installed.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let response = reqwest::Client::new()
-        .post(url)
-        .header("x-api-key", key)
-        .header("anthropic-version", API_VERSION)
-        .header("anthropic-beta", FALLBACK_BETA)
+    let client = reqwest::Client::new();
+    let req = match cfg.provider {
+        AiProvider::Anthropic => client
+            .post(format!("{base}/v1/messages"))
+            .header("x-api-key", key)
+            .header("anthropic-version", API_VERSION)
+            .header("anthropic-beta", FALLBACK_BETA),
+        AiProvider::Google => client
+            .post(format!(
+                "{base}/v1beta/models/{model}:streamGenerateContent?alt=sse"
+            ))
+            .header("x-goog-api-key", key),
+        AiProvider::OpenAi => client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(key),
+    };
+    let response = req
         .header("content-type", "application/json")
         .json(&request_body(cfg, &prompt))
         .send()
@@ -273,7 +387,7 @@ pub async fn ask(
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| AiError::Network(e.to_string()))?;
         for event in parser.push(&chunk) {
-            if let Some(text) = state.apply(&event)? {
+            if let Some(text) = state.apply(cfg.provider, &event)? {
                 on_text(&text);
             }
         }
@@ -354,8 +468,29 @@ pub struct StreamState {
 
 impl StreamState {
     /// Apply one event; returns new visible text.
-    pub fn apply(&mut self, event: &SseEvent) -> Result<Option<String>, AiError> {
+    pub fn apply(
+        &mut self,
+        provider: AiProvider,
+        event: &SseEvent,
+    ) -> Result<Option<String>, AiError> {
         let data = &event.data;
+        if data["error"].is_object() {
+            return Err(AiError::Http {
+                status: data["error"]["code"].as_u64().unwrap_or(0) as u16,
+                message: data["error"]["message"]
+                    .as_str()
+                    .unwrap_or("stream error")
+                    .to_owned(),
+            });
+        }
+        match provider {
+            AiProvider::Anthropic => self.apply_anthropic(data),
+            AiProvider::Google => self.apply_google(data),
+            AiProvider::OpenAi => self.apply_openai(data),
+        }
+    }
+
+    fn apply_anthropic(&mut self, data: &Json) -> Result<Option<String>, AiError> {
         match data["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 self.model = data["message"]["model"].as_str().map(str::to_owned);
@@ -373,16 +508,58 @@ impl StreamState {
                     self.refusal = Some(explanation.to_owned());
                 }
             }
-            "error" => {
-                return Err(AiError::Http {
-                    status: 0,
-                    message: data["error"]["message"]
-                        .as_str()
-                        .unwrap_or("stream error")
-                        .to_owned(),
-                });
-            }
             _ => {}
+        }
+        Ok(None)
+    }
+
+    fn apply_google(&mut self, data: &Json) -> Result<Option<String>, AiError> {
+        if let Some(model) = data["modelVersion"].as_str() {
+            self.model = Some(model.to_owned());
+        }
+        if let Some(reason) = data["candidates"][0]["finishReason"].as_str() {
+            let mapped = match reason {
+                "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => {
+                    self.refusal = Some(reason.to_owned());
+                    "refusal"
+                }
+                other => other,
+            };
+            self.stop_reason = Some(mapped.to_owned());
+        }
+        if let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part["text"].as_str() {
+                    out.push_str(text);
+                }
+            }
+            if !out.is_empty() {
+                self.text.push_str(&out);
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    }
+
+    fn apply_openai(&mut self, data: &Json) -> Result<Option<String>, AiError> {
+        if let Some(model) = data["model"].as_str() {
+            self.model = Some(model.to_owned());
+        }
+        if let Some(reason) = data["choices"][0]["finish_reason"].as_str() {
+            let mapped = if reason == "content_filter" {
+                self.refusal = Some("content_filter".into());
+                "refusal"
+            } else {
+                reason
+            };
+            self.stop_reason = Some(mapped.to_owned());
+        }
+        if let Some(text) = data["choices"][0]["delta"]["content"].as_str()
+            && !text.is_empty()
+        {
+            self.text.push_str(text);
+            return Ok(Some(text.to_owned()));
         }
         Ok(None)
     }
@@ -530,7 +707,7 @@ mod tests {
         let mut seen = String::new();
         for piece in stream.chunks(3) {
             for e in parser.push(piece) {
-                if let Some(t) = state.apply(&e).unwrap() {
+                if let Some(t) = state.apply(AiProvider::Anthropic, &e).unwrap() {
                     seen.push_str(&t);
                 }
             }
@@ -549,7 +726,7 @@ mod tests {
             event: None,
             data: json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}),
         };
-        state.apply(&e).unwrap();
+        state.apply(AiProvider::Anthropic, &e).unwrap();
         assert!(matches!(
             state.finish(Dialect::Postgres, true),
             Err(AiError::Refused(_))
@@ -559,7 +736,83 @@ mod tests {
             event: None,
             data: json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
         };
-        assert!(matches!(state.apply(&e), Err(AiError::Http { .. })));
+        assert!(matches!(
+            state.apply(AiProvider::Anthropic, &e),
+            Err(AiError::Http { .. })
+        ));
+    }
+
+    #[test]
+    fn google_gemini_request_and_stream() {
+        let cfg = AiConfig {
+            provider: AiProvider::Google,
+            model: AiProvider::Google.default_model().into(),
+            base_url: AiProvider::Google.default_base_url().into(),
+            ..enabled()
+        };
+        let p = build_prompt(
+            &Task::GenerateSql {
+                question: "count users".into(),
+            },
+            &ctx(),
+        );
+        let body = request_body(&cfg, &p);
+        assert!(
+            body["system_instruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("PostgreSQL")
+        );
+        assert_eq!(body["contents"][0]["role"], "user");
+
+        let stream = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"```sql\\nSELECT COUNT(*) \"}],\"role\":\"model\"}}],\"modelVersion\":\"gemini-2.5-flash\"}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"FROM users;\\n```\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-2.5-flash\"}\n\n",
+        )
+        .as_bytes();
+        let mut parser = SseParser::default();
+        let mut state = StreamState::default();
+        for e in parser.push(stream) {
+            state.apply(AiProvider::Google, &e).unwrap();
+        }
+        let answer = state.finish(Dialect::Postgres, true).unwrap();
+        assert_eq!(answer.sql.as_deref(), Some("SELECT COUNT(*) FROM users;"));
+        assert_eq!(answer.model.as_deref(), Some("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn openai_request_and_stream() {
+        let cfg = AiConfig {
+            provider: AiProvider::OpenAi,
+            model: AiProvider::OpenAi.default_model().into(),
+            base_url: AiProvider::OpenAi.default_base_url().into(),
+            ..enabled()
+        };
+        let p = build_prompt(
+            &Task::GenerateSql {
+                question: "list users".into(),
+            },
+            &ctx(),
+        );
+        let body = request_body(&cfg, &p);
+        assert_eq!(body["model"], OPENAI_DEFAULT_MODEL);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["role"], "user");
+
+        let stream = concat!(
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"```sql\\nSELECT * FROM users\\n```\"}}]}\n\n",
+            "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+        .as_bytes();
+        let mut parser = SseParser::default();
+        let mut state = StreamState::default();
+        for e in parser.push(stream) {
+            state.apply(AiProvider::OpenAi, &e).unwrap();
+        }
+        let answer = state.finish(Dialect::Postgres, true).unwrap();
+        assert_eq!(answer.sql.as_deref(), Some("SELECT * FROM users"));
+        assert_eq!(answer.model.as_deref(), Some("gpt-4o"));
     }
 
     #[test]

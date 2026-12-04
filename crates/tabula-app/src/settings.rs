@@ -4,12 +4,13 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, StyledExt as _, Theme, ThemeMode, h_flex, v_flex,
 };
 use gpui_kit::*;
-use tabula_config::{Settings, ThemeChoice};
+use tabula_ai::AiProvider;
+use tabula_config::{AiProviderChoice, Settings, ThemeChoice};
 
 use crate::connection_manager::Choice;
 
@@ -86,8 +87,10 @@ pub struct SettingsPanel {
     editor_font_size: Entity<InputState>,
     editor_font_family: Entity<InputState>,
     open_table_limit: Entity<InputState>,
+    ai_provider: Entity<SelectState<Vec<Choice<AiProviderChoice>>>>,
     ai_model: Entity<InputState>,
     ai_effort: Entity<SelectState<Vec<Choice<&'static str>>>>,
+    ai_base_url: Entity<InputState>,
     ai_key: Entity<InputState>,
     /// Whether an AI key is in the keychain (`None` while checking).
     ai_key_saved: Option<bool>,
@@ -110,6 +113,13 @@ impl SettingsPanel {
             let placeholder = placeholder.to_owned();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
+        let ai_provider = cx.new(|cx| {
+            let items = AiProviderChoice::ALL
+                .iter()
+                .map(|p| Choice::new(*p, crate::ai::provider_from_choice(*p).label()))
+                .collect();
+            SelectState::new(items, Some(IndexPath::new(0)), window, cx)
+        });
         let ai_effort = cx.new(|cx| {
             let items = AI_EFFORTS
                 .iter()
@@ -120,11 +130,13 @@ impl SettingsPanel {
         let ai_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("sk-ant-…  (stored in the system keychain)")
+                .placeholder(AiProvider::Anthropic.key_placeholder())
         });
         let mut this = Self {
+            ai_provider: ai_provider.clone(),
             ai_model: input(tabula_ai::DEFAULT_MODEL, window, cx),
             ai_effort,
+            ai_base_url: input("default provider URL", window, cx),
             ai_key,
             ai_key_saved: None,
             theme,
@@ -135,14 +147,47 @@ impl SettingsPanel {
             draft: Settings::default(),
             status: Status::None,
         };
+        cx.subscribe_in(
+            &ai_provider,
+            window,
+            |this, _, event: &SelectEvent<Vec<Choice<AiProviderChoice>>>, window, cx| {
+                if let SelectEvent::Confirm(Some(choice)) = event {
+                    let provider = crate::ai::provider_from_choice(*choice);
+                    let cur_model = this.ai_model.read(cx).value().trim().to_string();
+                    let is_other_default = AiProvider::ALL
+                        .iter()
+                        .any(|p| *p != provider && p.default_model() == cur_model);
+                    if cur_model.is_empty() || is_other_default {
+                        this.ai_model.update(cx, |i, cx| {
+                            i.set_value(provider.default_model(), window, cx);
+                        });
+                    }
+                    this.ai_key_saved = None;
+                    this.check_ai_key(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         this.load(settings(cx).clone(), window, cx);
         this.check_ai_key(cx);
         this
     }
 
+    fn selected_ai_provider(&self, cx: &App) -> AiProvider {
+        let choice = self
+            .ai_provider
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default();
+        crate::ai::provider_from_choice(choice)
+    }
+
     fn check_ai_key(&mut self, cx: &mut Context<Self>) {
+        let provider = self.selected_ai_provider(cx);
         cx.spawn(async move |this, cx| {
-            let saved = crate::runtime::blocking(|| crate::ai::stored_key().is_some())
+            let saved = crate::runtime::blocking(move || crate::ai::stored_key(provider).is_some())
                 .await
                 .unwrap_or(false);
             this.update(cx, |this, cx| {
@@ -156,11 +201,12 @@ impl SettingsPanel {
 
     /// Store (or, with an empty field, delete) the AI key in the keychain.
     fn save_ai_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = self.selected_ai_provider(cx);
         let key = self.ai_key.read(cx).value().trim().to_string();
         self.ai_key.update(cx, |i, cx| i.set_value("", window, cx));
         cx.spawn(async move |this, cx| {
             let saved = !key.is_empty();
-            let result = crate::runtime::blocking(move || crate::ai::store_key(&key))
+            let result = crate::runtime::blocking(move || crate::ai::store_key(provider, &key))
                 .await
                 .and_then(|r| r.map_err(tabula_core::Error::Connect));
             this.update(cx, |this, cx| {
@@ -220,7 +266,14 @@ impl SettingsPanel {
             window,
             cx,
         );
+        let provider = AiProviderChoice::ALL
+            .iter()
+            .position(|p| *p == s.ai.provider)
+            .map(IndexPath::new);
+        self.ai_provider
+            .update(cx, |t, cx| t.set_selected_index(provider, window, cx));
         set(&self.ai_model, s.ai.model.clone(), window, cx);
+        set(&self.ai_base_url, s.ai.base_url.clone(), window, cx);
         let effort = AI_EFFORTS
             .iter()
             .position(|e| *e == s.ai.effort)
@@ -259,7 +312,14 @@ impl SettingsPanel {
         s.query.open_table_limit = text(&self.open_table_limit)
             .parse()
             .map_err(|_| "Open table limit: enter a whole number".to_string())?;
+        s.ai.provider = self
+            .ai_provider
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default();
         s.ai.model = text(&self.ai_model);
+        s.ai.base_url = text(&self.ai_base_url);
         s.ai.effort = self
             .ai_effort
             .read(cx)
@@ -487,7 +547,7 @@ impl Render for SettingsPanel {
                             .gap_1()
                             .child(self.checkbox(
                                 "ai-enabled",
-                                "Enable the AI assistant (Claude API)",
+                                "Enable the AI assistant",
                                 d.ai.enabled,
                                 |s, v| s.ai.enabled = v,
                                 cx,
@@ -509,6 +569,13 @@ impl Render for SettingsPanel {
                             .into_any_element(),
                     ))
                     .child(field(
+                        "Provider",
+                        div()
+                            .w(px(240.))
+                            .child(Select::new(&self.ai_provider).small())
+                            .into_any_element(),
+                    ))
+                    .child(field(
                         "Model",
                         Input::new(&self.ai_model).small().into_any_element(),
                     ))
@@ -518,6 +585,10 @@ impl Render for SettingsPanel {
                             .w(px(140.))
                             .child(Select::new(&self.ai_effort).small())
                             .into_any_element(),
+                    ))
+                    .child(field(
+                        "Base URL",
+                        Input::new(&self.ai_base_url).small().into_any_element(),
                     ))
                     .child(field(
                         "API key",

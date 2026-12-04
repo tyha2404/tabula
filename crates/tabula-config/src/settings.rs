@@ -132,15 +132,36 @@ impl Default for SshSettings {
     }
 }
 
+/// Supported AI API providers (stored in `settings.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProviderChoice {
+    #[default]
+    Anthropic,
+    Google,
+    Openai,
+}
+
+impl AiProviderChoice {
+    pub const ALL: [AiProviderChoice; 3] = [
+        AiProviderChoice::Anthropic,
+        AiProviderChoice::Google,
+        AiProviderChoice::Openai,
+    ];
+}
+
 /// AI assistant. Off until the user turns it on; the API key lives in the
 /// keychain, never here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
     pub enabled: bool,
+    pub provider: AiProviderChoice,
     pub model: String,
     /// `low` | `medium` | `high`.
     pub effort: String,
+    /// Optional custom base URL (empty uses the provider's default endpoint).
+    pub base_url: String,
     /// Allow requests while connected to a Production connection.
     pub allow_production: bool,
     /// Send table and column names as context (never row data).
@@ -151,8 +172,10 @@ impl Default for AiSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: AiProviderChoice::Anthropic,
             model: "claude-opus-5-5".into(),
             effort: "medium".into(),
+            base_url: String::new(),
             allow_production: false,
             send_schema: true,
         }
@@ -220,10 +243,14 @@ impl Settings {
         self.query.open_table_limit = self.query.open_table_limit.clamp(1, 1_000_000);
         let ai = &mut self.ai;
         ai.model = ai.model.trim().to_owned();
-        if ai.model.is_empty() {
+        ai.base_url = ai.base_url.trim().to_owned();
+        if ai.model.is_empty() && ai.provider == AiProviderChoice::Anthropic {
             ai.model = AiSettings::default().model;
         }
-        if !matches!(ai.effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+        if !matches!(
+            ai.effort.as_str(),
+            "low" | "medium" | "high" | "xhigh" | "max"
+        ) {
             ai.effort = AiSettings::default().effort;
         }
         if let Some(w) = &mut self.window {

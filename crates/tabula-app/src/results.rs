@@ -2091,7 +2091,11 @@ impl ResultsPanel {
                                 } else {
                                     format!("Submit ({pending})")
                                 })
-                                .tooltip("Save the changes (Ctrl+S)")
+                                .tooltip(concat!(
+                                    "Save the changes (",
+                                    crate::primary_label!("S"),
+                                    ")"
+                                ))
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.submit(set_ix, window, cx)
@@ -2200,20 +2204,25 @@ impl ResultsPanel {
             .font_family("monospace")
             .text_sm()
             .when(self.log.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child("Ctrl+Enter runs the statement at the cursor, Ctrl+Shift+Enter the whole script."),
-                )
+                this.child(div().text_color(theme.muted_foreground).child(concat!(
+                    crate::primary_label!("Enter"),
+                    " runs the statement at the cursor, ",
+                    crate::primary_label!("Shift+Enter"),
+                    " the whole script.",
+                )))
             })
             .children(self.log.iter().map(|entry| {
                 let (status, color): (String, Hsla) = match &entry.status {
                     LogStatus::Running => ("running…".into(), theme.muted_foreground),
-                    LogStatus::Rows { count, elapsed } => {
-                        (format!("{count} rows in {}", format_ms(elapsed.as_millis() as u64)), theme.success)
-                    }
+                    LogStatus::Rows { count, elapsed } => (
+                        format!("{count} rows in {}", format_ms(elapsed.as_millis() as u64)),
+                        theme.success,
+                    ),
                     LogStatus::Affected { count, elapsed } => (
-                        format!("{count} rows affected in {}", format_ms(elapsed.as_millis() as u64)),
+                        format!(
+                            "{count} rows affected in {}",
+                            format_ms(elapsed.as_millis() as u64)
+                        ),
                         theme.success,
                     ),
                     LogStatus::Failed(msg) => (msg.clone(), theme.danger),
@@ -2227,7 +2236,9 @@ impl ResultsPanel {
                             .when(is_info, |this| this.text_color(theme.muted_foreground))
                             .child(entry.text.clone()),
                     )
-                    .when(!status.is_empty(), |this| this.child(div().pl_4().text_color(color).child(status)))
+                    .when(!status.is_empty(), |this| {
+                        this.child(div().pl_4().text_color(color).child(status))
+                    })
             }))
     }
 }

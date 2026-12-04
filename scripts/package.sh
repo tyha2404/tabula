@@ -7,6 +7,10 @@
 # Usage: scripts/package.sh [--no-build]
 set -euo pipefail
 
+if [ "$(uname -s)" = "Darwin" ]; then
+  exec "$(dirname "$0")/package-macos.sh" "$@"
+fi
+
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

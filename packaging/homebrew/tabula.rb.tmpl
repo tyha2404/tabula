@@ -1,0 +1,20 @@
+cask "tabula" do
+  version "@VERSION@"
+  sha256 "@MACOS_DMG_SHA256@"
+
+  url "https://github.com/tyha2404/tabula/releases/download/v#{version}/tabula-#{version}-macos-universal.dmg"
+  name "Tabula"
+  desc "Fast, native database IDE written in Rust (GPUI)"
+  homepage "https://github.com/tyha2404/tabula"
+
+  depends_on macos: ">= :big_sur"
+
+  app "Tabula.app"
+
+  zap trash: [
+    "~/Library/Application Support/tabula",
+    "~/Library/Caches/tabula",
+    "~/Library/Preferences/app.tabula.Tabula.plist",
+    "~/Library/Saved Application State/app.tabula.Tabula.savedState",
+  ]
+end

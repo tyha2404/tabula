@@ -974,7 +974,11 @@ impl ConsoleTab {
                     .primary()
                     .icon(IconName::Play)
                     .label("Run")
-                    .tooltip("Run statement at cursor or selection (Ctrl+Enter)")
+                    .tooltip(concat!(
+                        "Run statement at cursor or selection (",
+                        crate::primary_label!("Enter"),
+                        ")"
+                    ))
                     .disabled(!connected || running)
                     .on_click(cx.listener(|this, _, window, cx| this.run_statement(window, cx))),
             )
@@ -983,7 +987,11 @@ impl ConsoleTab {
                     .small()
                     .icon(IconName::ListVideo)
                     .label("Run script")
-                    .tooltip("Run every statement (Ctrl+Shift+Enter)")
+                    .tooltip(concat!(
+                        "Run every statement (",
+                        crate::primary_label!("Shift+Enter"),
+                        ")"
+                    ))
                     .disabled(!connected || running)
                     .on_click(cx.listener(|this, _, window, cx| this.run_script(window, cx))),
             )
@@ -992,7 +1000,7 @@ impl ConsoleTab {
                     .small()
                     .icon(IconName::Square)
                     .label("Cancel")
-                    .tooltip("Cancel (Ctrl+.)")
+                    .tooltip(concat!("Cancel (", crate::primary_label!("."), ")"))
                     .disabled(!running)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             )
@@ -1106,76 +1114,76 @@ async fn run_plan(
 
     let (plan, cleanup): (Vec<_>, Vec<_>) = plan.into_iter().partition(|p| !p.cleanup);
     let result: Result<(), (Error, Option<usize>)> = async {
-    for planned in plan {
-        if stop.load(Ordering::SeqCst) {
-            return Err((Error::Cancelled, None));
-        }
-        let (manual, in_tx) = this
-            .update(cx, |t, _| (t.tx_mode == TxMode::Manual, t.in_transaction))
-            .map_err(|_| (Error::Cancelled, None))?;
-
-        // Manual mode: open a transaction before the first real statement.
-        if manual && !in_tx && !matches!(planned.kind, StatementKind::Transaction(_)) {
-            let begin = session.begin_statement();
-            execute_one(&this, &session, begin, cx)
-                .await
-                .map_err(fail_at(None))?;
-            this.update(cx, |t, cx| {
-                t.in_transaction = true;
-                cx.notify();
-            })
-            .ok();
-        }
-
-        let started = Instant::now();
-        let outcome = execute_one(&this, &session, &planned.sql, cx).await;
-        let entry = HistoryEntry {
-            at: HistoryEntry::now_ms(),
-            connection_id: source.id.clone(),
-            source: match this.update(cx, |t, _| t.database.clone()).ok().flatten() {
-                Some(db) => format!("{} / {db}", source.display_name()),
-                None => source.display_name(),
-            },
-            sql: planned.sql.clone(),
-            elapsed_ms: match &outcome {
-                Ok(Some((_, elapsed))) => elapsed.as_millis() as u64,
-                _ => started.elapsed().as_millis() as u64,
-            },
-            rows: match &outcome {
-                Ok(Some((rows, _))) => *rows,
-                _ => None,
-            },
-            error: outcome.as_ref().err().map(|e| e.to_string()),
-        };
-        this.update(cx, |t, cx| {
-            if settings(cx).history.enabled {
-                t.history.update(cx, |h, cx| h.record(entry, cx));
+        for planned in plan {
+            if stop.load(Ordering::SeqCst) {
+                return Err((Error::Cancelled, None));
             }
-        })
-        .ok();
-        outcome.map_err(|e| {
-            let position = match &e {
-                Error::Query(q) => q
-                    .position
-                    .map(|p| tabula_sql::char_pos_to_byte(&planned.sql, p as usize)),
-                _ => None,
-            };
-            (e, planned.offset.map(|o| o + position.unwrap_or(0)))
-        })?;
+            let (manual, in_tx) = this
+                .update(cx, |t, _| (t.tx_mode == TxMode::Manual, t.in_transaction))
+                .map_err(|_| (Error::Cancelled, None))?;
 
-        if let StatementKind::Transaction(tx) = planned.kind {
+            // Manual mode: open a transaction before the first real statement.
+            if manual && !in_tx && !matches!(planned.kind, StatementKind::Transaction(_)) {
+                let begin = session.begin_statement();
+                execute_one(&this, &session, begin, cx)
+                    .await
+                    .map_err(fail_at(None))?;
+                this.update(cx, |t, cx| {
+                    t.in_transaction = true;
+                    cx.notify();
+                })
+                .ok();
+            }
+
+            let started = Instant::now();
+            let outcome = execute_one(&this, &session, &planned.sql, cx).await;
+            let entry = HistoryEntry {
+                at: HistoryEntry::now_ms(),
+                connection_id: source.id.clone(),
+                source: match this.update(cx, |t, _| t.database.clone()).ok().flatten() {
+                    Some(db) => format!("{} / {db}", source.display_name()),
+                    None => source.display_name(),
+                },
+                sql: planned.sql.clone(),
+                elapsed_ms: match &outcome {
+                    Ok(Some((_, elapsed))) => elapsed.as_millis() as u64,
+                    _ => started.elapsed().as_millis() as u64,
+                },
+                rows: match &outcome {
+                    Ok(Some((rows, _))) => *rows,
+                    _ => None,
+                },
+                error: outcome.as_ref().err().map(|e| e.to_string()),
+            };
             this.update(cx, |t, cx| {
-                match tx {
-                    TxControl::Begin => t.in_transaction = true,
-                    TxControl::Commit | TxControl::Rollback => t.in_transaction = false,
-                    TxControl::Savepoint => {}
+                if settings(cx).history.enabled {
+                    t.history.update(cx, |h, cx| h.record(entry, cx));
                 }
-                cx.notify();
             })
             .ok();
+            outcome.map_err(|e| {
+                let position = match &e {
+                    Error::Query(q) => q
+                        .position
+                        .map(|p| tabula_sql::char_pos_to_byte(&planned.sql, p as usize)),
+                    _ => None,
+                };
+                (e, planned.offset.map(|o| o + position.unwrap_or(0)))
+            })?;
+
+            if let StatementKind::Transaction(tx) = planned.kind {
+                this.update(cx, |t, cx| {
+                    match tx {
+                        TxControl::Begin => t.in_transaction = true,
+                        TxControl::Commit | TxControl::Rollback => t.in_transaction = false,
+                        TxControl::Savepoint => {}
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
         }
-    }
-    Ok(())
+        Ok(())
     }
     .await;
 

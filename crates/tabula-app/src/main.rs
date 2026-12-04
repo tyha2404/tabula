@@ -8,6 +8,8 @@ mod connection_manager;
 mod connections;
 mod console;
 mod databases;
+mod ddl_viewer;
+mod diagram_view;
 mod edit;
 mod explorer;
 mod grid;
@@ -16,6 +18,7 @@ mod inspections;
 mod metadata;
 mod results;
 mod runtime;
+mod server_monitor;
 mod settings;
 mod tools;
 mod workspace;
@@ -61,6 +64,24 @@ macro_rules! primary {
         }
     };
 }
+
+/// Human-readable primary shortcut label (`Cmd+...` on macOS, `Ctrl+...` elsewhere).
+#[cfg(target_os = "macos")]
+macro_rules! primary_label {
+    ($key:literal) => {
+        concat!("Cmd+", $key)
+    };
+}
+
+/// Human-readable primary shortcut label (`Cmd+...` on macOS, `Ctrl+...` elsewhere).
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary_label {
+    ($key:literal) => {
+        concat!("Ctrl+", $key)
+    };
+}
+
+pub(crate) use primary_label;
 
 const USAGE: &str = "\
 Tabula — a fast, native database IDE

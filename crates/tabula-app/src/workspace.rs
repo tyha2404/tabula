@@ -28,8 +28,11 @@ use crate::connection_manager::{Choice, ConnectionManager, ManagerEvent};
 use crate::connections::{self, Connections, Source, environment_color};
 use crate::console::{ConsoleEvent, ConsoleTab};
 use crate::databases::Databases;
+use crate::ddl_viewer::DdlViewerPanel;
+use crate::diagram_view::DiagramPanel;
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::history::{HistoryEvent, HistoryPanel, QueryHistory};
+use crate::server_monitor::ServerMonitorPanel;
 use crate::settings::{self, SettingsEvent, SettingsPanel, settings};
 use crate::tools::{ToolContext, ToolEvent, ToolTab};
 use crate::{
@@ -42,13 +45,27 @@ const WINDOW_SAVE_DELAY: Duration = Duration::from_millis(1000);
 /// Console text is saved this long after the last change.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 
-const WELCOME_SQL: &str = "-- Welcome to Tabula.\n\
--- Pick a connection in the toolbar (or create one with Connections…).\n\
---   Ctrl+Enter        run the statement at the cursor (or the selection)\n\
---   Ctrl+Shift+Enter  run the whole script\n\
---   Ctrl+.            cancel        Ctrl+T / Ctrl+W  new / close console\n\
---   Ctrl+Space        completion    Ctrl+Alt+E       query history\n\n\
-SELECT 1 AS hello;\n";
+const WELCOME_SQL: &str = concat!(
+    "-- Welcome to Tabula.\n",
+    "-- Pick a connection in the toolbar (or create one with Connections…).\n",
+    "--   ",
+    crate::primary_label!("Enter"),
+    "        run the statement at the cursor (or the selection)\n",
+    "--   ",
+    crate::primary_label!("Shift+Enter"),
+    "  run the whole script\n",
+    "--   ",
+    crate::primary_label!("."),
+    "            cancel        ",
+    crate::primary_label!("T"),
+    " / ",
+    crate::primary_label!("W"),
+    "  new / close console\n",
+    "--   Ctrl+Space        completion    ",
+    crate::primary_label!("Alt+E"),
+    "       query history\n\n",
+    "SELECT 1 AS hello;\n",
+);
 
 type ConnectionSelect = SelectState<Vec<Choice<String>>>;
 
@@ -449,6 +466,40 @@ impl Workspace {
         });
     }
 
+    /// DDL & DML viewer backed by the metadata catalog.
+    pub fn open_ddl_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.require_tool_context(window, cx) else {
+            return;
+        };
+        self.open_tool("ddl-viewer", "DDL Viewer", window, cx, move |window, cx| {
+            cx.new(|cx| DdlViewerPanel::new(ctx, window, cx))
+        });
+    }
+
+    /// ER Diagram reverse-engineered from the active schema.
+    pub fn open_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.require_tool_context(window, cx) else {
+            return;
+        };
+        self.open_tool("er-diagram", "ER Diagram", window, cx, move |window, cx| {
+            cx.new(|cx| DiagramPanel::new(ctx, window, cx))
+        });
+    }
+
+    /// Server process monitor and query/session control.
+    pub fn open_server_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.require_tool_context(window, cx) else {
+            return;
+        };
+        self.open_tool(
+            "server-monitor",
+            "Server Monitor",
+            window,
+            cx,
+            move |window, cx| cx.new(|cx| ServerMonitorPanel::new(ctx, window, cx)),
+        );
+    }
+
     /// SQL from a tool: into a new console named `title`, or the active one.
     fn sql_to_console(
         &mut self,
@@ -833,7 +884,11 @@ impl Workspace {
                     .ghost()
                     .icon(IconName::Clock)
                     .label("History")
-                    .tooltip("Query history (Ctrl+Alt+E)")
+                    .tooltip(concat!(
+                        "Query history (",
+                        crate::primary_label!("Alt+E"),
+                        ")"
+                    ))
                     .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx))),
             )
             .child(
@@ -872,7 +927,7 @@ impl Workspace {
                     .small()
                     .ghost()
                     .icon(IconName::Settings)
-                    .tooltip("Settings (Ctrl+,)")
+                    .tooltip(concat!("Settings (", crate::primary_label!(","), ")"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
     }
@@ -963,7 +1018,7 @@ impl Workspace {
                     .xsmall()
                     .ghost()
                     .icon(IconName::Plus)
-                    .tooltip("New console (Ctrl+T)")
+                    .tooltip(concat!("New console (", crate::primary_label!("T"), ")"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_console(window, cx))),
             )
     }
@@ -1028,7 +1083,12 @@ impl Workspace {
 type OpenTool = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
 
 /// Entries of the toolbar's Tools menu.
-const TOOL_ENTRIES: &[(&str, OpenTool)] = &[("AI Assistant", Workspace::open_ai)];
+const TOOL_ENTRIES: &[(&str, OpenTool)] = &[
+    ("DDL Viewer", Workspace::open_ddl_viewer),
+    ("ER Diagram", Workspace::open_diagram),
+    ("Server Monitor", Workspace::open_server_monitor),
+    ("AI Assistant", Workspace::open_ai),
+];
 
 fn connection_choices(connections: &Connections) -> Vec<Choice<String>> {
     connections
