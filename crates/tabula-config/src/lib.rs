@@ -14,6 +14,7 @@ pub use consoles::{SavedConsole, SavedConsoles};
 pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretStore};
 pub use settings::{
+    AiSettings,
     Appearance, EditorSettings, HistorySettings, QuerySettings, Settings, SshSettings, ThemeChoice,
     WindowState,
 };

@@ -1,0 +1,73 @@
+{
+  "query": "/* select#1 */ select `a`.`g` AS `g`,count(0) AS `count(*)` from `tabula`.`tdrv_cap_e1` `a` join `tabula`.`tdrv_cap_e2` `b` where (`a`.`id` = `b`.`e1`) group by `a`.`g` order by count(0)",
+  "inputs": [
+    {
+      "inputs": [
+        {
+          "inputs": [
+            {
+              "inputs": [
+                {
+                  "inputs": [
+                    {
+                      "alias": "b",
+                      "operation": "Table scan on b",
+                      "table_name": "tdrv_cap_e2",
+                      "access_type": "table",
+                      "schema_name": "tabula",
+                      "used_columns": [
+                        "id",
+                        "e1"
+                      ],
+                      "estimated_rows": 3.0,
+                      "estimated_total_cost": 0.55
+                    }
+                  ],
+                  "condition": "(b.e1 is not null)",
+                  "operation": "Filter: (b.e1 is not null)",
+                  "access_type": "filter",
+                  "estimated_rows": 3.0,
+                  "estimated_total_cost": 0.55
+                },
+                {
+                  "alias": "a",
+                  "covering": false,
+                  "operation": "Single-row index lookup on a using PRIMARY (id=b.e1)",
+                  "index_name": "PRIMARY",
+                  "table_name": "tdrv_cap_e1",
+                  "access_type": "index",
+                  "schema_name": "tabula",
+                  "used_columns": [
+                    "id",
+                    "g"
+                  ],
+                  "estimated_rows": 1.0,
+                  "lookup_condition": "id=b.e1",
+                  "index_access_type": "index_lookup",
+                  "estimated_total_cost": 0.2833333333333333
+                }
+              ],
+              "join_type": "inner join",
+              "operation": "Nested loop inner join",
+              "access_type": "join",
+              "estimated_rows": 3.0,
+              "join_algorithm": "nested_loop",
+              "estimated_total_cost": 1.6
+            }
+          ],
+          "operation": "Aggregate using temporary table",
+          "access_type": "temp_table_aggregate"
+        }
+      ],
+      "operation": "Table scan on <temporary>",
+      "table_name": "<temporary>",
+      "access_type": "table"
+    }
+  ],
+  "operation": "Sort: count(*)",
+  "query_type": "select",
+  "access_type": "sort",
+  "sort_fields": [
+    "count(*)"
+  ]
+}

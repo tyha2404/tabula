@@ -2,10 +2,10 @@
 
 pub mod query_canvas;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use tabula_meta::{ConstraintKind, SchemaObjects};
+use tabula_meta::{ConstraintKind, SchemaObjects, Table, primary_key_columns};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cardinality {
@@ -51,10 +51,23 @@ pub struct Diagram {
     pub edges: Vec<DiagramEdge>,
 }
 
-/// Reverse-engineer an ER [`Diagram`] from [`SchemaObjects`] with an automatic grid/layered layout.
+/// Reverse-engineer an ER [`Diagram`] from [`SchemaObjects`] with an automatic layered layout.
+///
+/// Each foreign key becomes one edge from the referencing (child) table to the referenced
+/// (parent) table; `from_columns[i]` pairs with `to_columns[i]`. A foreign key declared
+/// without a column list references the parent's primary key, in key order.
+///
+/// Cardinality: `OneToOne` when the foreign-key columns are exactly the child's primary
+/// key or a unique constraint / unique index; otherwise `ZeroOrOneToMany` when any FK
+/// column is nullable and `OneToMany` when none is.
 pub fn from_schema(objects: &SchemaObjects) -> Diagram {
     let mut nodes = Vec::with_capacity(objects.tables.len());
     let mut edges = Vec::new();
+    let tables: HashMap<&str, &Table> = objects
+        .tables
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
 
     for table in &objects.tables {
         let mut fk_cols = Vec::new();
@@ -67,6 +80,14 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
             } = &c.kind
             {
                 fk_cols.extend(columns.iter().cloned());
+                let to_columns = if ref_columns.is_empty() {
+                    tables
+                        .get(ref_table.as_str())
+                        .map(|t| primary_key_columns(t))
+                        .unwrap_or_default()
+                } else {
+                    ref_columns.clone()
+                };
                 let any_nullable = columns.iter().any(|cn| {
                     table
                         .columns
@@ -74,7 +95,9 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
                         .find(|col| &col.name == cn)
                         .is_some_and(|col| col.nullable)
                 });
-                let cardinality = if any_nullable {
+                let cardinality = if is_unique_column_set(table, columns) {
+                    Cardinality::OneToOne
+                } else if any_nullable {
                     Cardinality::ZeroOrOneToMany
                 } else {
                     Cardinality::OneToMany
@@ -84,19 +107,20 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
                     from_table: table.name.clone(),
                     from_columns: columns.clone(),
                     to_table: ref_table.clone(),
-                    to_columns: ref_columns.clone(),
+                    to_columns,
                     cardinality,
                 });
             }
         }
 
+        let pk = primary_key_columns(table);
         let columns: Vec<DiagramColumn> = table
             .columns
             .iter()
             .map(|c| DiagramColumn {
                 name: c.name.clone(),
                 type_name: c.type_name.clone(),
-                primary_key: c.primary_key,
+                primary_key: c.primary_key || pk.contains(&c.name),
                 foreign_key: fk_cols.contains(&c.name),
                 nullable: c.nullable,
             })
@@ -123,30 +147,247 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
     }
 }
 
-/// Simple layered/grid auto-layout: referenced parent tables are placed in earlier columns.
+/// Whether `columns` (as a set) is the primary key, a unique constraint or a unique index
+/// of `table`, i.e. each value combination occurs at most once.
+fn is_unique_column_set(table: &Table, columns: &[String]) -> bool {
+    if columns.is_empty() {
+        return false;
+    }
+    let wanted: HashSet<&str> = columns.iter().map(String::as_str).collect();
+    let same = |cols: &[String]| {
+        cols.len() == wanted.len() && cols.iter().all(|c| wanted.contains(c.as_str()))
+    };
+    same(&primary_key_columns(table))
+        || table.constraints.iter().any(|c| match &c.kind {
+            ConstraintKind::Unique { columns } | ConstraintKind::PrimaryKey { columns } => {
+                same(columns)
+            }
+            _ => false,
+        })
+        || table.indexes.iter().any(|i| i.unique && same(&i.columns))
+}
+
+const MARGIN: f32 = 24.0;
+const LAYER_GAP: f32 = 80.0;
+const NODE_GAP: f32 = 40.0;
+const SWEEPS: usize = 8;
+
+/// Layered (Sugiyama-style) auto-layout.
+///
+/// 1. Cycles are broken by ignoring DFS back edges; self references are ignored.
+/// 2. Each table is ranked by its foreign-key depth: tables referencing nothing are in
+///    layer 0 (left), a child is one layer right of its deepest parent. Edges therefore
+///    point right-to-left (child → parent).
+/// 3. Within each layer, tables are ordered by the barycenter of their neighbours in the
+///    adjacent layers (alternating down / up sweeps) to reduce edge crossings.
+/// 4. Layers are placed left to right and stacked vertically with fixed gaps, so boxes
+///    never overlap. Tables without any relationship are placed in a grid to the right.
 pub fn auto_layout(nodes: &mut [DiagramNode], edges: &[DiagramEdge]) {
-    let mut in_degree: HashMap<&str, usize> = nodes.iter().map(|n| (n.table.as_str(), 0)).collect();
+    let n = nodes.len();
+    if n == 0 {
+        return;
+    }
+    let index: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, nd)| (nd.table.as_str(), i))
+        .collect();
+
+    // child -> parents (deduplicated, no self loops).
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for e in edges {
-        if e.from_table != e.to_table
-            && let Some(deg) = in_degree.get_mut(e.from_table.as_str())
+        if let (Some(&c), Some(&p)) = (
+            index.get(e.from_table.as_str()),
+            index.get(e.to_table.as_str()),
+        ) && c != p
+            && !parents[c].contains(&p)
         {
-            *deg += 1;
+            parents[c].push(p);
+        }
+    }
+    let parents = break_cycles(&parents);
+    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (c, ps) in parents.iter().enumerate() {
+        for &p in ps {
+            neighbours[c].push(p);
+            neighbours[p].push(c);
         }
     }
 
-    let mut order: Vec<usize> = (0..nodes.len()).collect();
-    order.sort_by_key(|&i| in_degree.get(nodes[i].table.as_str()).copied().unwrap_or(0));
+    // Ranks (longest path from a root), memoised.
+    let mut rank: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        compute_rank(i, &parents, &mut rank);
+    }
+    let rank: Vec<usize> = rank.into_iter().map(|r| r.unwrap_or(0)).collect();
 
-    let cols = 3usize;
-    let x_gap = 290.0f32;
-    let y_gap = 40.0f32;
-    let mut col_y = vec![24.0f32; cols];
+    let (connected, isolated): (Vec<usize>, Vec<usize>) =
+        (0..n).partition(|&i| !neighbours[i].is_empty());
 
-    for (pos, idx) in order.into_iter().enumerate() {
-        let col = pos % cols;
-        nodes[idx].x = 24.0 + (col as f32) * x_gap;
-        nodes[idx].y = col_y[col];
-        col_y[col] += nodes[idx].height + y_gap;
+    let layer_count = connected.iter().map(|&i| rank[i] + 1).max().unwrap_or(0);
+    let mut layers: Vec<Vec<usize>> = vec![Vec::new(); layer_count];
+    for &i in &connected {
+        layers[rank[i]].push(i);
+    }
+
+    order_by_barycenter(&mut layers, &neighbours, &rank);
+
+    // Coordinates.
+    let mut x = MARGIN;
+    let layer_heights: Vec<f32> = layers
+        .iter()
+        .map(|l| {
+            l.iter().map(|&i| nodes[i].height).sum::<f32>()
+                + NODE_GAP * l.len().saturating_sub(1) as f32
+        })
+        .collect();
+    let tallest = layer_heights.iter().copied().fold(0.0f32, f32::max);
+    for (layer, h) in layers.iter().zip(&layer_heights) {
+        let mut y = MARGIN + (tallest - h) / 2.0;
+        let mut width = 0.0f32;
+        for &i in layer {
+            nodes[i].x = x;
+            nodes[i].y = y;
+            y += nodes[i].height + NODE_GAP;
+            width = width.max(nodes[i].width);
+        }
+        x += width + LAYER_GAP;
+    }
+
+    // Unrelated tables: a roughly square grid right of the layered part.
+    if !isolated.is_empty() {
+        let cols = (isolated.len() as f32).sqrt().ceil() as usize;
+        let col_width = isolated
+            .iter()
+            .map(|&i| nodes[i].width)
+            .fold(0.0f32, f32::max);
+        let mut y = MARGIN;
+        for row in isolated.chunks(cols) {
+            let row_height = row.iter().map(|&i| nodes[i].height).fold(0.0f32, f32::max);
+            for (c, &i) in row.iter().enumerate() {
+                nodes[i].x = x + c as f32 * (col_width + NODE_GAP);
+                nodes[i].y = y;
+            }
+            y += row_height + NODE_GAP;
+        }
+    }
+}
+
+/// Remove DFS back edges from the child → parents graph so it becomes acyclic.
+fn break_cycles(parents: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mark {
+        New,
+        Active,
+        Done,
+    }
+    let n = parents.len();
+    let mut mark = vec![Mark::New; n];
+    let mut kept: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for start in 0..n {
+        if mark[start] != Mark::New {
+            continue;
+        }
+        // Iterative DFS: (node, next parent position).
+        let mut stack = vec![(start, 0usize)];
+        mark[start] = Mark::Active;
+        while let Some(top) = stack.last_mut() {
+            let (v, pos) = *top;
+            if let Some(&p) = parents[v].get(pos) {
+                top.1 += 1;
+                match mark[p] {
+                    Mark::Active => {} // back edge: drop it
+                    Mark::Done => kept[v].push(p),
+                    Mark::New => {
+                        kept[v].push(p);
+                        mark[p] = Mark::Active;
+                        stack.push((p, 0));
+                    }
+                }
+            } else {
+                mark[v] = Mark::Done;
+                stack.pop();
+            }
+        }
+    }
+    kept
+}
+
+fn compute_rank(start: usize, parents: &[Vec<usize>], rank: &mut [Option<usize>]) {
+    // Iterative post-order over the (acyclic) parent graph.
+    let mut stack = vec![start];
+    while let Some(&v) = stack.last() {
+        if rank[v].is_some() {
+            stack.pop();
+            continue;
+        }
+        let pending: Vec<usize> = parents[v]
+            .iter()
+            .copied()
+            .filter(|&p| rank[p].is_none())
+            .collect();
+        if pending.is_empty() {
+            rank[v] = Some(
+                parents[v]
+                    .iter()
+                    .map(|&p| rank[p].unwrap_or(0) + 1)
+                    .max()
+                    .unwrap_or(0),
+            );
+            stack.pop();
+        } else {
+            stack.extend(pending);
+        }
+    }
+}
+
+/// Reorder nodes inside each layer by the mean relative position of their neighbours in
+/// the layers already processed by the sweep (down: earlier layers, up: later layers).
+fn order_by_barycenter(layers: &mut [Vec<usize>], neighbours: &[Vec<usize>], rank: &[usize]) {
+    let n = neighbours.len();
+    let mut pos = vec![0.0f32; n];
+    let refresh = |layers: &[Vec<usize>], pos: &mut [f32]| {
+        for layer in layers {
+            let len = layer.len().max(1) as f32;
+            for (k, &i) in layer.iter().enumerate() {
+                pos[i] = (k as f32 + 0.5) / len;
+            }
+        }
+    };
+    refresh(layers, &mut pos);
+
+    for sweep in 0..SWEEPS {
+        let down = sweep % 2 == 0;
+        let order: Vec<usize> = if down {
+            (1..layers.len()).collect()
+        } else {
+            (0..layers.len().saturating_sub(1)).rev().collect()
+        };
+        for r in order {
+            let mut keyed: Vec<(f32, usize, usize)> = layers[r]
+                .iter()
+                .enumerate()
+                .map(|(k, &i)| {
+                    let adj: Vec<f32> = neighbours[i]
+                        .iter()
+                        .filter(|&&j| if down { rank[j] < r } else { rank[j] > r })
+                        .map(|&j| pos[j])
+                        .collect();
+                    let bary = if adj.is_empty() {
+                        pos[i]
+                    } else {
+                        adj.iter().sum::<f32>() / adj.len() as f32
+                    };
+                    (bary, k, i)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            layers[r] = keyed.into_iter().map(|(_, _, i)| i).collect();
+            let len = layers[r].len().max(1) as f32;
+            for (k, &i) in layers[r].iter().enumerate() {
+                pos[i] = (k as f32 + 0.5) / len;
+            }
+        }
     }
 }
 

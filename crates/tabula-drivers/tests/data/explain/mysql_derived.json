@@ -1,0 +1,94 @@
+{
+  "query_block": {
+    "select_id": 1,
+    "cost_info": {
+      "query_cost": "2.65"
+    },
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "b",
+          "access_type": "ALL",
+          "possible_keys": [
+            "PRIMARY"
+          ],
+          "rows_examined_per_scan": 3,
+          "rows_produced_per_join": 3,
+          "filtered": "100.00",
+          "cost_info": {
+            "read_cost": "0.25",
+            "eval_cost": "0.30",
+            "prefix_cost": "0.55",
+            "data_read_per_join": "48"
+          },
+          "used_columns": [
+            "id",
+            "e1"
+          ]
+        }
+      },
+      {
+        "table": {
+          "table_name": "d",
+          "access_type": "ref",
+          "possible_keys": [
+            "<auto_key0>"
+          ],
+          "key": "<auto_key0>",
+          "used_key_parts": [
+            "g"
+          ],
+          "key_length": "5",
+          "ref": [
+            "tabula.b.id"
+          ],
+          "rows_examined_per_scan": 2,
+          "rows_produced_per_join": 6,
+          "filtered": "100.00",
+          "cost_info": {
+            "read_cost": "1.50",
+            "eval_cost": "0.60",
+            "prefix_cost": "2.65",
+            "data_read_per_join": "144"
+          },
+          "used_columns": [
+            "g",
+            "c"
+          ],
+          "materialized_from_subquery": {
+            "using_temporary_table": true,
+            "dependent": false,
+            "cacheable": true,
+            "query_block": {
+              "select_id": 2,
+              "cost_info": {
+                "query_cost": "0.55"
+              },
+              "grouping_operation": {
+                "using_temporary_table": true,
+                "using_filesort": false,
+                "table": {
+                  "table_name": "tdrv_cap_e1",
+                  "access_type": "ALL",
+                  "rows_examined_per_scan": 3,
+                  "rows_produced_per_join": 3,
+                  "filtered": "100.00",
+                  "cost_info": {
+                    "read_cost": "0.25",
+                    "eval_cost": "0.30",
+                    "prefix_cost": "0.55",
+                    "data_read_per_join": "48"
+                  },
+                  "used_columns": [
+                    "id",
+                    "g"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

@@ -8,3 +8,9 @@ license.workspace = true
 tabula-core = { workspace = true }
 tabula-meta = { path = "../tabula-meta" }
 tabula-sql = { workspace = true }
+
+[dev-dependencies]
+# Used only by the env-gated integration tests that apply generated DDL to real databases.
+tabula-drivers = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }

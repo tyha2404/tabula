@@ -1,7 +1,61 @@
-//! Turning result sets into text: CSV, TSV, JSON, SQL `INSERT` and Markdown.
+//! Turning result sets into text: CSV, TSV, JSON, JSON Lines, SQL `INSERT` /
+//! `UPDATE` / upsert, Markdown, XML and HTML.
 //!
 //! Everything streams through [`std::io::Write`], so exporting a large result
 //! never builds the whole file in memory.
+//!
+//! # Full values
+//!
+//! Exports always write complete values, never the grid's truncated display
+//! text. Binary values are written as lowercase hex: `0x` + two digits per
+//! byte in CSV, TSV, JSON, Markdown and HTML; dialect-specific blob literals
+//! in SQL; hex digits (no prefix) with `encoding="hex"` in XML.
+//!
+//! # XML
+//!
+//! ```xml
+//! <rows>
+//!   <row>
+//!     <id>1</id>
+//!     <count__ name="count(*)">3</count__>
+//!     <data encoding="hex">dead</data>
+//!     <note null="true"/>
+//!     <odd encoding="base64">eAF5</odd>
+//!   </row>
+//! </rows>
+//! ```
+//!
+//! - Each column becomes an element named after the column, sanitized to a
+//!   valid XML 1.0 `Name`: characters that are not name characters (and `:`)
+//!   become `_`; a name that does not start with a letter or `_`, or that
+//!   starts with `xml` in any case, gets a `_` prefix; an empty name is `_`.
+//!   When the element name differs from the column name, the original is kept
+//!   in a `name` attribute.
+//! - NULL is an empty element with `null="true"`.
+//! - Text containing characters XML 1.0 cannot represent at all (control
+//!   characters below U+0020 other than tab, line feed and carriage return,
+//!   and U+FFFE / U+FFFF) is written as base64 of its UTF-8 bytes, with
+//!   `encoding="base64"`, so no data is lost. Carriage returns are written
+//!   as `&#xD;` so XML line-end normalization keeps them.
+//! - In the `name` attribute, unrepresentable characters become U+FFFD.
+//!
+//! # HTML
+//!
+//! NULL is `<td class="null">NULL</td>`; an empty string is `<td></td>`.
+//!
+//! # Keyed SQL formats
+//!
+//! [`Format::SqlUpdate`] and [`Format::SqlUpsert`] need
+//! [`Options::key_columns`] (the primary key); they are listed in
+//! [`Format::KEYED`], not in [`Format::ALL`]. Without valid key columns
+//! [`write`] fails with [`io::ErrorKind::InvalidInput`] before writing
+//! anything. Upserts per dialect:
+//! - PostgreSQL, SQLite (3.24+) and Generic:
+//!   `INSERT ... ON CONFLICT (pk) DO UPDATE SET c = EXCLUDED.c`
+//!   (`DO NOTHING` when every column is a key column);
+//! - MySQL / MariaDB: `INSERT ... ON DUPLICATE KEY UPDATE c = VALUES(c)`
+//!   (`VALUES()` is deprecated but still accepted by MySQL 8 and is the
+//!   only form MariaDB supports).
 
 use std::fmt;
 use std::io::{self, Write};
@@ -19,9 +73,16 @@ pub enum Format {
     Markdown,
     Xml,
     Html,
+    /// One `UPDATE ... WHERE <key columns>` per row; needs
+    /// [`Options::key_columns`].
+    SqlUpdate,
+    /// `INSERT` that updates existing rows on a key conflict; needs
+    /// [`Options::key_columns`].
+    SqlUpsert,
 }
 
 impl Format {
+    /// Formats that need no options beyond the defaults.
     pub const ALL: [Format; 8] = [
         Format::Csv,
         Format::Tsv,
@@ -33,13 +94,21 @@ impl Format {
         Format::Html,
     ];
 
+    /// Formats that need [`Options::key_columns`].
+    pub const KEYED: [Format; 2] = [Format::SqlUpdate, Format::SqlUpsert];
+
+    /// Whether this format needs [`Options::key_columns`].
+    pub fn needs_key_columns(self) -> bool {
+        matches!(self, Format::SqlUpdate | Format::SqlUpsert)
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Format::Csv => "csv",
             Format::Tsv => "tsv",
             Format::Json => "json",
             Format::JsonLines => "jsonl",
-            Format::SqlInsert => "sql",
+            Format::SqlInsert | Format::SqlUpdate | Format::SqlUpsert => "sql",
             Format::Markdown => "md",
             Format::Xml => "xml",
             Format::Html => "html",
@@ -58,6 +127,8 @@ impl fmt::Display for Format {
             Format::Markdown => "Markdown",
             Format::Xml => "XML",
             Format::Html => "HTML",
+            Format::SqlUpdate => "SQL UPDATE",
+            Format::SqlUpsert => "SQL upsert",
         })
     }
 }
@@ -70,8 +141,11 @@ pub struct Options {
     pub dialect: Dialect,
     /// Include the header row (CSV / TSV).
     pub header: bool,
-    /// Rows per INSERT statement.
+    /// Rows per INSERT statement (SQL INSERT and upsert).
     pub rows_per_insert: usize,
+    /// Columns identifying a row (the primary key), for SQL UPDATE and
+    /// upsert. Names must match result column names exactly.
+    pub key_columns: Vec<String>,
 }
 
 impl Default for Options {
@@ -81,6 +155,7 @@ impl Default for Options {
             dialect: Dialect::Generic,
             header: true,
             rows_per_insert: 100,
+            key_columns: Vec::new(),
         }
     }
 }
@@ -102,19 +177,36 @@ pub fn write<'a, W: Write>(
         Format::Markdown => write_markdown(out, columns, rows),
         Format::Xml => write_xml(out, columns, rows),
         Format::Html => write_html(out, columns, rows),
+        Format::SqlUpdate => write_updates(out, columns, rows, options),
+        Format::SqlUpsert => write_upserts(out, columns, rows, options),
     }
 }
 
 /// Format into a string (for the clipboard).
+///
+/// Never panics: when the format cannot be produced (a keyed format without
+/// valid [`Options::key_columns`]), the result is a single SQL comment line
+/// `-- cannot export: <reason>`. Use [`try_to_string`] to get the error.
 pub fn to_string<'a>(
     format: Format,
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
     options: &Options,
 ) -> String {
+    try_to_string(format, columns, rows, options)
+        .unwrap_or_else(|e| format!("-- cannot export: {e}\n"))
+}
+
+/// Format into a string, reporting invalid options as an error.
+pub fn try_to_string<'a>(
+    format: Format,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+    options: &Options,
+) -> io::Result<String> {
     let mut buf = Vec::new();
-    write(&mut buf, format, columns, rows, options).expect("writing to memory cannot fail");
-    String::from_utf8(buf).expect("formats produce UTF-8")
+    write(&mut buf, format, columns, rows, options)?;
+    Ok(String::from_utf8(buf).expect("formats produce UTF-8"))
 }
 
 // ----- CSV / TSV ------------------------------------------------------------
@@ -254,13 +346,140 @@ fn write_inserts<'a, W: Write>(
     rows: impl IntoIterator<Item = &'a Row>,
     options: &Options,
 ) -> io::Result<u64> {
-    let d = options.dialect;
-    let table = options
+    write_insert_batches(out, columns, rows, options, "")
+}
+
+/// Quoted, possibly schema-qualified target table.
+fn quoted_table(options: &Options) -> String {
+    options
         .table
         .split('.')
-        .map(|part| quote_ident(part, d))
+        .map(|part| quote_ident(part, options.dialect))
         .collect::<Vec<_>>()
-        .join(".");
+        .join(".")
+}
+
+fn invalid_input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Positions of [`Options::key_columns`] in `columns`.
+fn key_indices(columns: &[Column], options: &Options) -> io::Result<Vec<usize>> {
+    if options.key_columns.is_empty() {
+        return Err(invalid_input(
+            "no key columns given (the table's primary key is needed)".into(),
+        ));
+    }
+    options
+        .key_columns
+        .iter()
+        .map(|k| {
+            columns
+                .iter()
+                .position(|c| &c.name == k)
+                .ok_or_else(|| invalid_input(format!("key column {k:?} is not in the result")))
+        })
+        .collect()
+}
+
+fn write_updates<'a, W: Write>(
+    out: &mut W,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+    options: &Options,
+) -> io::Result<u64> {
+    let d = options.dialect;
+    let keys = key_indices(columns, options)?;
+    let set_cols: Vec<usize> = (0..columns.len()).filter(|i| !keys.contains(i)).collect();
+    if set_cols.is_empty() {
+        return Err(invalid_input(
+            "every column is a key column: nothing to update".into(),
+        ));
+    }
+    let table = quoted_table(options);
+    let names: Vec<String> = columns.iter().map(|c| quote_ident(&c.name, d)).collect();
+    let mut n = 0;
+    for row in rows {
+        write!(out, "UPDATE {table} SET ")?;
+        for (j, &i) in set_cols.iter().enumerate() {
+            if j > 0 {
+                out.write_all(b", ")?;
+            }
+            write!(out, "{} = {}", names[i], sql_literal(&row[i], d))?;
+        }
+        out.write_all(b" WHERE ")?;
+        for (j, &i) in keys.iter().enumerate() {
+            if j > 0 {
+                out.write_all(b" AND ")?;
+            }
+            match &row[i] {
+                Value::Null => write!(out, "{} IS NULL", names[i])?,
+                v => write!(out, "{} = {}", names[i], sql_literal(v, d))?,
+            }
+        }
+        out.write_all(b";\n")?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn write_upserts<'a, W: Write>(
+    out: &mut W,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+    options: &Options,
+) -> io::Result<u64> {
+    let d = options.dialect;
+    let keys = key_indices(columns, options)?;
+    let name = |i: usize| quote_ident(&columns[i].name, d);
+    let others: Vec<usize> = (0..columns.len()).filter(|i| !keys.contains(i)).collect();
+    let suffix = match d {
+        Dialect::MySql => {
+            // No-op assignment of the key when there is nothing else to set.
+            let targets = if others.is_empty() { &keys } else { &others };
+            let sets: Vec<String> = targets
+                .iter()
+                .map(|&i| {
+                    if others.is_empty() {
+                        format!("{0} = {0}", name(i))
+                    } else {
+                        format!("{0} = VALUES({0})", name(i))
+                    }
+                })
+                .collect();
+            format!("\nON DUPLICATE KEY UPDATE {}", sets.join(", "))
+        }
+        _ => {
+            let target: Vec<String> = keys.iter().map(|&i| name(i)).collect();
+            if others.is_empty() {
+                format!("\nON CONFLICT ({}) DO NOTHING", target.join(", "))
+            } else {
+                let sets: Vec<String> = others
+                    .iter()
+                    .map(|&i| format!("{0} = EXCLUDED.{0}", name(i)))
+                    .collect();
+                format!(
+                    "\nON CONFLICT ({}) DO UPDATE SET {}",
+                    target.join(", "),
+                    sets.join(", ")
+                )
+            }
+        }
+    };
+    write_insert_batches(out, columns, rows, options, &suffix)
+}
+
+/// Multi-row `INSERT` statements of [`Options::rows_per_insert`] rows, each
+/// followed by `suffix` (an upsert clause, or nothing).
+fn write_insert_batches<'a, W: Write>(
+    out: &mut W,
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a Row>,
+    options: &Options,
+    suffix: &str,
+) -> io::Result<u64> {
+    let d = options.dialect;
+    let table = quoted_table(options);
     let column_list = columns
         .iter()
         .map(|c| quote_ident(&c.name, d))
@@ -272,7 +491,7 @@ fn write_inserts<'a, W: Write>(
     for row in rows {
         if n.is_multiple_of(per as u64) {
             if n > 0 {
-                out.write_all(b";\n")?;
+                writeln!(out, "{suffix};")?;
             }
             write!(out, "INSERT INTO {table} ({column_list}) VALUES\n  (")?;
         } else {
@@ -288,7 +507,7 @@ fn write_inserts<'a, W: Write>(
         n += 1;
     }
     if n > 0 {
-        out.write_all(b";\n")?;
+        writeln!(out, "{suffix};")?;
     }
     Ok(n)
 }
@@ -392,18 +611,102 @@ fn write_jsonl<'a>(
     Ok(count)
 }
 
-fn escape_xml(out: &mut dyn Write, s: &str) -> io::Result<()> {
+// ----- XML ------------------------------------------------------------------
+
+/// Characters XML 1.0 documents may contain at all (`Char` production;
+/// Rust `char`s are never surrogates).
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+}
+
+/// XML 1.0 (5th edition) `NameStartChar`, without `:` (namespaces).
+fn is_name_start(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | '_' | 'a'..='z'
+        | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// XML 1.0 `NameChar`, without `:`.
+fn is_name_char(c: char) -> bool {
+    is_name_start(c)
+        || matches!(c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
+
+/// A valid XML element name for column `name` (see the module docs).
+pub fn xml_element_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| if is_name_char(c) { c } else { '_' })
+        .collect();
+    let needs_prefix = match out.chars().next() {
+        None => true,
+        Some(first) => !is_name_start(first) || out.to_lowercase().starts_with("xml"),
+    };
+    if needs_prefix {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Escape element text; the caller guarantees every char is an XML char.
+fn escape_xml_text(out: &mut dyn Write, s: &str) -> io::Result<()> {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.write_all(b"&amp;")?,
+            '<' => out.write_all(b"&lt;")?,
+            '>' => out.write_all(b"&gt;")?,
+            // A raw CR would be normalized away by XML parsers.
+            '\r' => out.write_all(b"&#xD;")?,
+            _ => write!(out, "{ch}")?,
+        }
+    }
+    Ok(())
+}
+
+/// Escape a double-quoted attribute value; unrepresentable chars become
+/// U+FFFD, whitespace controls are character references (attribute
+/// normalization would turn them into spaces).
+fn escape_xml_attr(out: &mut dyn Write, s: &str) -> io::Result<()> {
     for ch in s.chars() {
         match ch {
             '&' => out.write_all(b"&amp;")?,
             '<' => out.write_all(b"&lt;")?,
             '>' => out.write_all(b"&gt;")?,
             '"' => out.write_all(b"&quot;")?,
-            '\'' => out.write_all(b"&apos;")?,
-            _ => write!(out, "{ch}")?,
+            '\t' => out.write_all(b"&#x9;")?,
+            '\n' => out.write_all(b"&#xA;")?,
+            '\r' => out.write_all(b"&#xD;")?,
+            c if !is_xml_char(c) => out.write_all("\u{FFFD}".as_bytes())?,
+            c => write!(out, "{c}")?,
         }
     }
     Ok(())
+}
+
+/// Standard base64 (RFC 4648, with padding).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (k, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if k <= chunk.len() {
+                out.push(ALPHABET[(n >> shift) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 fn write_xml<'a>(
@@ -411,29 +714,72 @@ fn write_xml<'a>(
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
 ) -> io::Result<u64> {
+    // Opening tags without the closing `>`, e.g. `<count__ name="count(*)"`.
+    let mut open = Vec::with_capacity(columns.len());
+    let mut names = Vec::with_capacity(columns.len());
+    for col in columns {
+        let element = xml_element_name(&col.name);
+        let mut tag = Vec::new();
+        write!(tag, "<{element}")?;
+        if element != col.name {
+            tag.extend_from_slice(b" name=\"");
+            escape_xml_attr(&mut tag, &col.name)?;
+            tag.push(b'"');
+        }
+        open.push(tag);
+        names.push(element);
+    }
+
     out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")?;
     let mut count = 0u64;
     for row in rows {
         out.write_all(b"  <row>\n")?;
-        for (i, col) in columns.iter().enumerate() {
-            out.write_all(b"    <")?;
-            escape_xml(out, &col.name)?;
-            match &row[i] {
-                Value::Null => out.write_all(b" null=\"true\"/>\n")?,
+        for (i, v) in row.iter().enumerate().take(columns.len()) {
+            out.write_all(b"    ")?;
+            out.write_all(&open[i])?;
+            match v {
+                Value::Null => {
+                    out.write_all(b" null=\"true\"/>\n")?;
+                    continue;
+                }
+                Value::Bytes(b) => {
+                    out.write_all(b" encoding=\"hex\">")?;
+                    out.write_all(&hex(b).as_bytes()[2..])?;
+                }
                 v => {
-                    out.write_all(b">")?;
-                    escape_xml(out, &v.to_string())?;
-                    out.write_all(b"</")?;
-                    escape_xml(out, &col.name)?;
-                    out.write_all(b">\n")?;
+                    let text = plain_text(v);
+                    if text.chars().all(is_xml_char) {
+                        out.write_all(b">")?;
+                        escape_xml_text(out, &text)?;
+                    } else {
+                        out.write_all(b" encoding=\"base64\">")?;
+                        out.write_all(base64(text.as_bytes()).as_bytes())?;
+                    }
                 }
             }
+            writeln!(out, "</{}>", names[i])?;
         }
         out.write_all(b"  </row>\n")?;
         count += 1;
     }
     out.write_all(b"</rows>\n")?;
     Ok(count)
+}
+
+// ----- HTML -----------------------------------------------------------------
+
+fn escape_html(out: &mut dyn Write, s: &str) -> io::Result<()> {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.write_all(b"&amp;")?,
+            '<' => out.write_all(b"&lt;")?,
+            '>' => out.write_all(b"&gt;")?,
+            '"' => out.write_all(b"&quot;")?,
+            '\'' => out.write_all(b"&#39;")?,
+            _ => write!(out, "{ch}")?,
+        }
+    }
+    Ok(())
 }
 
 fn write_html<'a>(
@@ -444,7 +790,7 @@ fn write_html<'a>(
     out.write_all(b"<table>\n  <thead><tr>")?;
     for col in columns {
         out.write_all(b"<th>")?;
-        escape_xml(out, &col.name)?;
+        escape_html(out, &col.name)?;
         out.write_all(b"</th>")?;
     }
     out.write_all(b"</tr></thead>\n  <tbody>\n")?;
@@ -452,10 +798,12 @@ fn write_html<'a>(
     for row in rows {
         out.write_all(b"    <tr>")?;
         for v in row {
-            out.write_all(b"<td>")?;
-            if !matches!(v, Value::Null) {
-                escape_xml(out, &v.to_string())?;
+            if v.is_null() {
+                out.write_all(b"<td class=\"null\">NULL</td>")?;
+                continue;
             }
+            out.write_all(b"<td>")?;
+            escape_html(out, &plain_text(v))?;
             out.write_all(b"</td>")?;
         }
         out.write_all(b"</tr>\n")?;
@@ -589,5 +937,253 @@ mod tests {
         );
         let sql = to_string(Format::SqlInsert, &c, &rows, &Options::default());
         assert_eq!(sql.matches("INSERT INTO").count(), 100);
+    }
+
+    /// The probe from the review: odd column names, a control character,
+    /// a long blob and NULLs.
+    fn probe() -> (Vec<Column>, Vec<Row>) {
+        (
+            cols(&["total amount", "count(*)", "b"]),
+            vec![
+                vec![
+                    Value::Text("x\u{1}y".into()),
+                    Value::Text(String::new()),
+                    Value::Bytes(vec![0xab; 40]),
+                ],
+                vec![Value::Null, Value::Null, Value::Null],
+            ],
+        )
+    }
+
+    #[test]
+    fn xml_element_names_are_valid() {
+        assert_eq!(xml_element_name("id"), "id");
+        assert_eq!(xml_element_name("count(*)"), "count___");
+        assert_eq!(xml_element_name("total amount"), "total_amount");
+        assert_eq!(xml_element_name("1st"), "_1st");
+        assert_eq!(xml_element_name("-x"), "_-x");
+        assert_eq!(xml_element_name("XmlData"), "_XmlData");
+        assert_eq!(xml_element_name("a:b"), "a_b");
+        assert_eq!(xml_element_name(""), "_");
+        assert_eq!(xml_element_name("é.ñ-1"), "é.ñ-1");
+    }
+
+    #[test]
+    fn xml_is_well_formed_and_lossless() {
+        let (c, r) = probe();
+        let xml = to_string(Format::Xml, &c, &r, &Options::default());
+        let blob = "ab".repeat(40);
+        assert_eq!(
+            xml,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n  <row>\n    \
+                 <total_amount name=\"total amount\" encoding=\"base64\">eAF5</total_amount>\n    \
+                 <count___ name=\"count(*)\"></count___>\n    \
+                 <b encoding=\"hex\">{blob}</b>\n  </row>\n  <row>\n    \
+                 <total_amount name=\"total amount\" null=\"true\"/>\n    \
+                 <count___ name=\"count(*)\" null=\"true\"/>\n    \
+                 <b null=\"true\"/>\n  </row>\n</rows>\n"
+            )
+        );
+        // No forbidden control character is ever written.
+        assert!(!xml.chars().any(|ch| ch < ' ' && ch != '\n'));
+    }
+
+    #[test]
+    fn xml_escapes_text_and_attributes() {
+        let c = cols(&["a\"<&\u{2}", "ok"]);
+        let r = vec![vec![
+            Value::Text("<&>\"' line\r\nend".into()),
+            Value::Int(5),
+        ]];
+        let xml = to_string(Format::Xml, &c, &r, &Options::default());
+        assert!(
+            xml.contains(
+                "<a____ name=\"a&quot;&lt;&amp;\u{FFFD}\">&lt;&amp;&gt;\"' line&#xD;\nend</a____>"
+            ),
+            "{xml}"
+        );
+        assert!(xml.contains("<ok>5</ok>"), "{xml}");
+    }
+
+    #[test]
+    fn base64_matches_rfc4648() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn html_full_blobs_and_distinct_null() {
+        let (c, r) = probe();
+        let html = to_string(Format::Html, &c, &r, &Options::default());
+        let blob = format!("0x{}", "ab".repeat(40));
+        assert!(
+            html.contains(&format!(
+                "<tr><td>x\u{1}y</td><td></td><td>{blob}</td></tr>"
+            )),
+            "{html}"
+        );
+        assert!(html.contains(
+            "<tr><td class=\"null\">NULL</td><td class=\"null\">NULL</td><td class=\"null\">NULL</td></tr>"
+        ));
+        assert!(html.contains("<th>count(*)</th>"));
+        let r = vec![vec![
+            Value::Text("<b>'x'</b>".into()),
+            Value::Null,
+            Value::Null,
+        ]];
+        let html = to_string(Format::Html, &c, &r, &Options::default());
+        assert!(
+            html.contains("<td>&lt;b&gt;&#39;x&#39;&lt;/b&gt;</td>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn no_text_format_truncates_blobs() {
+        let (c, r) = probe();
+        let blob = "ab".repeat(40);
+        for f in Format::ALL {
+            let out = to_string(f, &c, &r, &Options::default());
+            assert!(out.contains(&blob), "{f} truncates blobs:\n{out}");
+            assert!(!out.contains('…'), "{f}");
+        }
+    }
+
+    fn keyed(dialect: Dialect, keys: &[&str]) -> Options {
+        Options {
+            table: "public.people".into(),
+            dialect,
+            key_columns: keys.iter().map(|k| k.to_string()).collect(),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn sql_update_per_row_keyed_on_pk() {
+        let (c, r) = sample();
+        assert_eq!(
+            to_string(
+                Format::SqlUpdate,
+                &c,
+                &r,
+                &keyed(Dialect::Postgres, &["id"])
+            ),
+            "UPDATE \"public\".\"people\" SET \"name\" = 'Ann', \"note\" = 'a, \"b\"\nc' WHERE \"id\" = 1;\n\
+             UPDATE \"public\".\"people\" SET \"name\" = NULL, \"note\" = '' WHERE \"id\" = 2;\n"
+        );
+        let r2 = vec![vec![Value::Null, Value::Text("x".into()), Value::Int(3)]];
+        assert_eq!(
+            to_string(
+                Format::SqlUpdate,
+                &c,
+                &r2,
+                &keyed(Dialect::MySql, &["id", "note"])
+            ),
+            "UPDATE `public`.`people` SET `name` = 'x' WHERE `id` IS NULL AND `note` = 3;\n"
+        );
+    }
+
+    #[test]
+    fn sql_upsert_per_dialect() {
+        let (c, r) = sample();
+        let head = |q: char| {
+            format!(
+                "INSERT INTO {q}public{q}.{q}people{q} ({q}id{q}, {q}name{q}, {q}note{q}) VALUES\n  \
+                 (1, 'Ann', 'a, \"b\"\nc'),\n  (2, NULL, '')"
+            )
+        };
+        assert_eq!(
+            to_string(
+                Format::SqlUpsert,
+                &c,
+                &r,
+                &keyed(Dialect::Postgres, &["id"])
+            ),
+            format!(
+                "{}\nON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\", \"note\" = EXCLUDED.\"note\";\n",
+                head('"')
+            )
+        );
+        assert_eq!(
+            to_string(Format::SqlUpsert, &c, &r, &keyed(Dialect::Sqlite, &["id"])),
+            to_string(
+                Format::SqlUpsert,
+                &c,
+                &r,
+                &keyed(Dialect::Postgres, &["id"])
+            )
+        );
+        assert_eq!(
+            to_string(Format::SqlUpsert, &c, &r, &keyed(Dialect::MySql, &["id"])),
+            format!(
+                "{}\nON DUPLICATE KEY UPDATE `name` = VALUES(`name`), `note` = VALUES(`note`);\n",
+                head('`')
+            )
+        );
+        // Every column a key: nothing to update.
+        let one = cols(&["id"]);
+        let rows = vec![vec![Value::Int(1)]];
+        assert_eq!(
+            to_string(
+                Format::SqlUpsert,
+                &one,
+                &rows,
+                &keyed(Dialect::Postgres, &["id"])
+            ),
+            "INSERT INTO \"public\".\"people\" (\"id\") VALUES\n  (1)\nON CONFLICT (\"id\") DO NOTHING;\n"
+        );
+        assert!(
+            to_string(
+                Format::SqlUpsert,
+                &one,
+                &rows,
+                &keyed(Dialect::MySql, &["id"])
+            )
+            .ends_with("ON DUPLICATE KEY UPDATE `id` = `id`;\n")
+        );
+        // Batches each carry the clause.
+        let opts = Options {
+            rows_per_insert: 1,
+            ..keyed(Dialect::Postgres, &["id"])
+        };
+        let sql = to_string(Format::SqlUpsert, &c, &r, &opts);
+        assert_eq!(sql.matches("ON CONFLICT").count(), 2, "{sql}");
+    }
+
+    #[test]
+    fn keyed_formats_reject_missing_keys() {
+        let (c, r) = sample();
+        let mut out = Vec::new();
+        for f in Format::KEYED {
+            assert!(f.needs_key_columns());
+            for keys in [&[][..], &["nope"][..]] {
+                let err = write(&mut out, f, &c, &r, &keyed(Dialect::Postgres, keys)).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert!(out.is_empty(), "nothing written before the error");
+                assert!(
+                    to_string(f, &c, &r, &keyed(Dialect::Postgres, keys))
+                        .starts_with("-- cannot export: ")
+                );
+            }
+        }
+        let err = try_to_string(
+            Format::SqlUpdate,
+            &cols(&["id"]),
+            &[vec![Value::Int(1)]],
+            &keyed(Dialect::Postgres, &["id"]),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!Format::ALL.iter().any(|f| f.needs_key_columns()));
     }
 }

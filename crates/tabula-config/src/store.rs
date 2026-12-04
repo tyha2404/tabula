@@ -13,7 +13,7 @@ pub enum StoreError {
     Read { path: PathBuf, source: io::Error },
     #[error("cannot write {path}: {source}")]
     Write { path: PathBuf, source: io::Error },
-    #[error("{path} is not a valid connections file: {message}")]
+    #[error("{path} is not a valid Tabula file: {message}")]
     Parse { path: PathBuf, message: String },
     #[error("{path} was written by a newer Tabula (format version {version})")]
     Version { path: PathBuf, version: u32 },
@@ -54,10 +54,7 @@ impl ConnectionStore {
             }
             Err(source) => return Err(StoreError::Read { path, source }),
         };
-        let file: File = toml::from_str(&text).map_err(|e| StoreError::Parse {
-            path: path.clone(),
-            message: e.to_string(),
-        })?;
+        let file: File = toml::from_str(&text).map_err(|e| parse_error(&path, e))?;
         if file.version > FILE_VERSION {
             return Err(StoreError::Version {
                 path,
@@ -166,6 +163,60 @@ impl ConnectionStore {
 /// A fresh connection id.
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Copy a file that could not be parsed to `<file>.bak` (e.g.
+/// `bookmarks.toml.bak`) before anything may overwrite it. The backup always
+/// holds the most recent damaged content. Returns the backup path.
+pub(crate) fn backup_damaged(path: &Path) -> Option<PathBuf> {
+    let bak = backup_path(path);
+    match fs::copy(path, &bak) {
+        Ok(_) => {
+            restrict_permissions(&bak);
+            tracing::warn!("backed up damaged {} to {}", path.display(), bak.display());
+            Some(bak)
+        }
+        Err(e) => {
+            tracing::warn!("cannot back up {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// `<file>.bak` next to `path`.
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bak");
+    PathBuf::from(name)
+}
+
+/// Write `text` to `path` atomically (temp file + rename), private to the user.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
+    let write_err = |source| StoreError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(write_err)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text).map_err(write_err)?;
+    restrict_permissions(&tmp);
+    fs::rename(&tmp, path).map_err(write_err)
+}
+
+/// Parse error for `path`, after backing the file up to `<file>.bak`.
+pub(crate) fn parse_error(path: &Path, message: impl std::fmt::Display) -> StoreError {
+    let backup = backup_damaged(path);
+    StoreError::Parse {
+        path: path.to_owned(),
+        message: match backup {
+            Some(bak) => format!("{message} (a copy was kept in {})", bak.display()),
+            None => message.to_string(),
+        },
+    }
 }
 
 /// The file holds host names and user names: keep it private to the user.

@@ -34,11 +34,13 @@ impl SavedConsoles {
     }
 
     /// Load saved consoles; a missing or unreadable file yields none (the
-    /// app must start even if this file is damaged).
+    /// app must start even if this file is damaged). A damaged file is first
+    /// copied to `consoles.toml.bak`, since the next save replaces it.
     pub fn load(path: &std::path::Path) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
                 tracing::warn!("ignoring {}: {e}", path.display());
+                crate::store::backup_damaged(path);
                 Self::default()
             }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
@@ -101,5 +103,10 @@ mod tests {
 
         fs::write(&path, "consoles = 3").unwrap();
         assert_eq!(SavedConsoles::load(&path), SavedConsoles::default());
+        SavedConsoles::default().save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("consoles.toml.bak")).unwrap(),
+            "consoles = 3"
+        );
     }
 }

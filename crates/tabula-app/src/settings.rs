@@ -86,6 +86,11 @@ pub struct SettingsPanel {
     editor_font_size: Entity<InputState>,
     editor_font_family: Entity<InputState>,
     open_table_limit: Entity<InputState>,
+    ai_model: Entity<InputState>,
+    ai_effort: Entity<SelectState<Vec<Choice<&'static str>>>>,
+    ai_key: Entity<InputState>,
+    /// Whether an AI key is in the keychain (`None` while checking).
+    ai_key_saved: Option<bool>,
     draft: Settings,
     status: Status,
 }
@@ -105,7 +110,23 @@ impl SettingsPanel {
             let placeholder = placeholder.to_owned();
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
+        let ai_effort = cx.new(|cx| {
+            let items = AI_EFFORTS
+                .iter()
+                .map(|e| Choice::new(*e, e.to_string()))
+                .collect();
+            SelectState::new(items, Some(IndexPath::new(1)), window, cx)
+        });
+        let ai_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("sk-ant-…  (stored in the system keychain)")
+        });
         let mut this = Self {
+            ai_model: input(tabula_ai::DEFAULT_MODEL, window, cx),
+            ai_effort,
+            ai_key,
+            ai_key_saved: None,
             theme,
             ui_font_size: input("14", window, cx),
             editor_font_size: input("13", window, cx),
@@ -115,7 +136,53 @@ impl SettingsPanel {
             status: Status::None,
         };
         this.load(settings(cx).clone(), window, cx);
+        this.check_ai_key(cx);
         this
+    }
+
+    fn check_ai_key(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = crate::runtime::blocking(|| crate::ai::stored_key().is_some())
+                .await
+                .unwrap_or(false);
+            this.update(cx, |this, cx| {
+                this.ai_key_saved = Some(saved);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Store (or, with an empty field, delete) the AI key in the keychain.
+    fn save_ai_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.ai_key.read(cx).value().trim().to_string();
+        self.ai_key.update(cx, |i, cx| i.set_value("", window, cx));
+        cx.spawn(async move |this, cx| {
+            let saved = !key.is_empty();
+            let result = crate::runtime::blocking(move || crate::ai::store_key(&key))
+                .await
+                .and_then(|r| r.map_err(tabula_core::Error::Connect));
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.ai_key_saved = Some(saved);
+                        this.status = Status::Ok(
+                            if saved {
+                                "API key saved in the keychain"
+                            } else {
+                                "API key removed"
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(e) => this.status = Status::Error(e.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Fill the form with the settings in effect.
@@ -153,6 +220,13 @@ impl SettingsPanel {
             window,
             cx,
         );
+        set(&self.ai_model, s.ai.model.clone(), window, cx);
+        let effort = AI_EFFORTS
+            .iter()
+            .position(|e| *e == s.ai.effort)
+            .map(IndexPath::new);
+        self.ai_effort
+            .update(cx, |t, cx| t.set_selected_index(effort, window, cx));
         let ix = ThemeChoice::ALL
             .iter()
             .position(|t| *t == s.appearance.theme)
@@ -185,6 +259,13 @@ impl SettingsPanel {
         s.query.open_table_limit = text(&self.open_table_limit)
             .parse()
             .map_err(|_| "Open table limit: enter a whole number".to_string())?;
+        s.ai.model = text(&self.ai_model);
+        s.ai.effort = self
+            .ai_effort
+            .read(cx)
+            .selected_value()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         // Keep the window size recorded since the dialog opened.
         s.window = settings(cx).window;
         Ok(s.sanitized())
@@ -233,6 +314,8 @@ impl SettingsPanel {
             }))
     }
 }
+
+const AI_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 
 fn fmt_num(v: f32) -> String {
     if v.fract() == 0.0 {
@@ -370,6 +453,13 @@ impl Render for SettingsPanel {
                                 cx,
                             ))
                             .child(self.checkbox(
+                                "detect-concurrent",
+                                "Detect concurrent changes when saving edited rows",
+                                d.query.detect_concurrent_changes,
+                                |s, v| s.query.detect_concurrent_changes = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
                                 "history",
                                 "Record executed statements in Query History",
                                 d.history.enabled,
@@ -389,6 +479,67 @@ impl Render for SettingsPanel {
                             cx,
                         )
                         .into_any_element(),
+                    ))
+                    .child(section("AI ASSISTANT"))
+                    .child(field(
+                        "",
+                        v_flex()
+                            .gap_1()
+                            .child(self.checkbox(
+                                "ai-enabled",
+                                "Enable the AI assistant (Claude API)",
+                                d.ai.enabled,
+                                |s, v| s.ai.enabled = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "ai-schema",
+                                "Send table and column names as context (never row data)",
+                                d.ai.send_schema,
+                                |s, v| s.ai.send_schema = v,
+                                cx,
+                            ))
+                            .child(self.checkbox(
+                                "ai-production",
+                                "Allow the assistant on Production connections",
+                                d.ai.allow_production,
+                                |s, v| s.ai.allow_production = v,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "Model",
+                        Input::new(&self.ai_model).small().into_any_element(),
+                    ))
+                    .child(field(
+                        "Effort",
+                        div()
+                            .w(px(140.))
+                            .child(Select::new(&self.ai_effort).small())
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "API key",
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.ai_key).small()))
+                            .child(
+                                Button::new("save-ai-key")
+                                    .small()
+                                    .label("Save key")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_ai_key(window, cx)
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(muted).child(
+                                match self.ai_key_saved {
+                                    None => "",
+                                    Some(true) => "a key is saved",
+                                    Some(false) => "no key saved",
+                                },
+                            ))
+                            .into_any_element(),
                     ))
                     .child(section("ABOUT"))
                     .child(div().text_xs().text_color(muted).child(format!(

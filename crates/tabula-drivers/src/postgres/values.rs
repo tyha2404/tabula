@@ -1,12 +1,14 @@
-//! Decoding PostgreSQL binary-format values into [`Value`].
+//! Decoding PostgreSQL binary-format values into [`Value`], and encoding
+//! [`Value`] bind parameters.
 
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 
+use bytes::BytesMut;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use postgres_protocol::types as wire;
 use tabula_core::Value;
-use tokio_postgres::types::{FromSql, Kind, Type};
+use tokio_postgres::types::{Format, FromSql, IsNull, Kind, ToSql, Type};
 
 type BoxError = Box<dyn StdError + Sync + Send>;
 
@@ -24,6 +26,106 @@ impl<'a> FromSql<'a> for PgValue {
 
     fn accepts(_: &Type) -> bool {
         true
+    }
+}
+
+/// A bind parameter. Values are sent in the *text* format and converted by
+/// the server with the input function of the parameter type it inferred
+/// (exactly like a quoted literal), so every type — dates, intervals, arrays,
+/// `inet`, enums... — can be bound without a binary encoder for each.
+/// Values are never spliced into the SQL text.
+#[derive(Debug)]
+pub(crate) struct PgParam<'a>(pub &'a Value);
+
+/// How a parameter type wants booleans, numbers and bytes spelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamClass {
+    Integer,
+    Number,
+    Bytea,
+    Other,
+}
+
+fn param_class(ty: &Type) -> ParamClass {
+    match ty.oid() {
+        oid::INT2 | oid::INT4 | oid::INT8 | oid::OID => ParamClass::Integer,
+        oid::FLOAT4 | oid::FLOAT8 | oid::NUMERIC => ParamClass::Number,
+        oid::BYTEA => ParamClass::Bytea,
+        _ => match ty.kind() {
+            Kind::Domain(base) => param_class(base),
+            _ => ParamClass::Other,
+        },
+    }
+}
+
+/// bytea hex input format: `\x` followed by two hex digits per byte.
+fn hex_bytea(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(2 + bytes.len() * 2);
+    s.push_str("\\x");
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Text form of `value` for a parameter of type `ty` (`None` for NULL).
+pub(crate) fn param_text(value: &Value, ty: &Type) -> Result<Option<String>, BoxError> {
+    let class = param_class(ty);
+    Ok(Some(match value {
+        Value::Null => return Ok(None),
+        Value::Bool(b) => match class {
+            ParamClass::Integer | ParamClass::Number => if *b { "1" } else { "0" }.to_owned(),
+            _ => if *b { "true" } else { "false" }.to_owned(),
+        },
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) if f.is_nan() => "NaN".to_owned(),
+        Value::Float(f) if f.is_infinite() => {
+            if *f > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
+        }
+        Value::Float(f) if class == ParamClass::Integer && f.fract() == 0.0 => format!("{f:.0}"),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Decimal(s) => s.clone(),
+        Value::Text(s) | Value::Json(s) => match class {
+            // bytea's text input would interpret backslashes: send the bytes.
+            ParamClass::Bytea => hex_bytea(s.as_bytes()),
+            _ => s.clone(),
+        },
+        Value::Bytes(b) => match class {
+            ParamClass::Bytea => hex_bytea(b),
+            _ => String::from_utf8(b.clone()).map_err(|_| {
+                format!(
+                    "cannot bind binary data to a parameter of type {}",
+                    ty.name()
+                )
+            })?,
+        },
+        Value::Unsupported(name) => {
+            return Err(format!("cannot bind a value of unsupported type {name}").into());
+        }
+    }))
+}
+
+impl ToSql for PgParam<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+        match param_text(self.0, ty)? {
+            None => Ok(IsNull::Yes),
+            Some(text) => {
+                out.extend_from_slice(text.as_bytes());
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> Result<IsNull, BoxError> {
+        self.to_sql(ty, out)
+    }
+
+    fn encode_format(&self, _ty: &Type) -> Format {
+        Format::Text
     }
 }
 
@@ -253,6 +355,39 @@ mod tests {
         v.extend_from_slice(&days.to_be_bytes());
         v.extend_from_slice(&months.to_be_bytes());
         v
+    }
+
+    #[test]
+    fn param_text_per_type() {
+        let t = |v: Value, ty: Type| param_text(&v, &ty).unwrap();
+        assert_eq!(t(Value::Null, Type::INT4), None);
+        assert_eq!(t(Value::Bool(true), Type::BOOL).as_deref(), Some("true"));
+        assert_eq!(t(Value::Bool(true), Type::INT4).as_deref(), Some("1"));
+        assert_eq!(t(Value::Int(-7), Type::INT8).as_deref(), Some("-7"));
+        assert_eq!(t(Value::Float(1.5), Type::FLOAT8).as_deref(), Some("1.5"));
+        assert_eq!(t(Value::Float(3.0), Type::INT4).as_deref(), Some("3"));
+        assert_eq!(
+            t(Value::Float(f64::NEG_INFINITY), Type::FLOAT8).as_deref(),
+            Some("-Infinity")
+        );
+        assert_eq!(
+            t(Value::Decimal("12.50".into()), Type::NUMERIC).as_deref(),
+            Some("12.50")
+        );
+        assert_eq!(
+            t(Value::Text("a'b".into()), Type::TEXT).as_deref(),
+            Some("a'b")
+        );
+        assert_eq!(
+            t(Value::Bytes(vec![0, 0xff]), Type::BYTEA).as_deref(),
+            Some(r"\x00ff")
+        );
+        assert_eq!(
+            t(Value::Text(r"a\b".into()), Type::BYTEA).as_deref(),
+            Some(r"\x615c62")
+        );
+        assert!(param_text(&Value::Bytes(vec![0xff]), &Type::TEXT).is_err());
+        assert!(param_text(&Value::Unsupported("x".into()), &Type::TEXT).is_err());
     }
 
     #[test]

@@ -118,12 +118,20 @@ impl ColumnFilterEditor {
     fn set_filter(&mut self, filter: Option<ColumnFilter>, cx: &mut Context<Self>) {
         let col = self.col;
         if let Some(table) = self.table.as_ref().and_then(|t| t.upgrade()) {
-            table.update(cx, |t, cx| {
+            let (panel, set_ix) = table.update(cx, |t, cx| {
                 let d = t.delegate_mut();
                 d.data.set_column_filter(col, filter);
                 d.filter_open = None;
+                let target = (d.panel.clone(), d.set_ix);
                 t.refresh(cx);
                 cx.notify();
+                target
+            });
+            // Server-side paging re-queries with the new filters.
+            cx.defer(move |cx| {
+                panel
+                    .update(cx, |p, cx| p.grid_view_changed(set_ix, cx))
+                    .ok();
             });
         }
     }

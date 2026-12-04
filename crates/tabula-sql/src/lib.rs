@@ -30,7 +30,8 @@ pub use parser::{
     TableRef, extract_params, parse_statement, rewrite_params_for_dialect,
 };
 pub use query_builder::{
-    AggregateFn, ConditionNode, JoinKind, LogicalOp, QbColumn, QbJoin, QbTable, QueryModel, SortDir,
+    AggregateFn, ConditionNode, JoinKind, LogicalOp, QbColumn, QbJoin, QbRawJoin, QbTable,
+    QueryModel, SortDir,
 };
 pub use refactor::{
     NavigationTarget, expand_star, qualify_columns, rename_alias_or_cte, resolve_target_at,

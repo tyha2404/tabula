@@ -1,10 +1,10 @@
 //! SQL inspections returning diagnostics with spans and optional quick fixes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::parser::parse_statement;
-use crate::{Catalog, Dialect, Lexer, Token, TokenKind, split};
+use crate::parser::{ParsedStatement, TableRef, TableRefKind, parse_statement};
+use crate::{Catalog, Dialect, Lexer, TableMeta, Token, TokenKind, split};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -29,6 +29,104 @@ pub struct Diagnostic {
     pub quick_fix: Option<QuickFix>,
 }
 
+/// How a table reference resolved against the catalog.
+pub(crate) enum Resolved {
+    /// Columns are known.
+    Columns(Vec<String>),
+    /// The table is not in the catalog (an unknown-table diagnostic applies).
+    Unknown,
+    /// Columns cannot be determined (table function, `SELECT *` CTE, unloaded schema...).
+    Opaque,
+}
+
+/// Resolve every table reference of `parsed`, indexed like `parsed.table_refs`.
+pub(crate) fn resolve_tables(
+    parsed: &ParsedStatement,
+    cat: &Catalog,
+    default_schema: Option<&str>,
+) -> Vec<Resolved> {
+    let default_schema = default_schema.or(cat.default_schema.as_deref());
+    parsed
+        .table_refs
+        .iter()
+        .map(|tref| match tref.kind {
+            TableRefKind::Table => {
+                let schema = tref.schema.as_deref().or(default_schema);
+                if let Some(tm) = find_table_in_catalog(cat, schema, &tref.table) {
+                    Resolved::Columns(tm.columns.iter().map(|c| c.name.clone()).collect())
+                } else {
+                    match schema {
+                        // A schema we know nothing about, or one not loaded yet.
+                        Some(s) => match cat
+                            .schemas
+                            .iter()
+                            .find(|sc| sc.name.eq_ignore_ascii_case(s))
+                        {
+                            Some(sc) if sc.tables.is_some() => Resolved::Unknown,
+                            _ => Resolved::Opaque,
+                        },
+                        None => Resolved::Unknown,
+                    }
+                }
+            }
+            TableRefKind::Cte | TableRefKind::Derived(_) => match parsed.source_columns(tref) {
+                Some(cols) => Resolved::Columns(cols),
+                None => Resolved::Opaque,
+            },
+            TableRefKind::Function => Resolved::Opaque,
+        })
+        .collect()
+}
+
+/// Outcome of resolving an unqualified column name.
+pub(crate) enum ColumnMatch<'a> {
+    /// Exactly one table in the nearest scope has it.
+    One(&'a TableRef),
+    Ambiguous,
+    /// No visible table has it, and every visible table is known.
+    NotFound,
+    /// Cannot tell (some visible table has unknown columns, or there are none).
+    Unknown,
+}
+
+/// Resolve an unqualified column seen from `scope`: the nearest scope with a
+/// table that has the column wins (correlated subqueries see outer tables).
+pub(crate) fn match_column<'a>(
+    parsed: &'a ParsedStatement,
+    resolved: &[Resolved],
+    scope: usize,
+    column: &str,
+) -> ColumnMatch<'a> {
+    let mut saw_table = false;
+    for s in parsed.scope_chain(scope) {
+        let mut matches = Vec::new();
+        for (ix, tref) in parsed.table_refs.iter().enumerate() {
+            if tref.scope != s {
+                continue;
+            }
+            saw_table = true;
+            match &resolved[ix] {
+                Resolved::Columns(cols) => {
+                    if cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+                        matches.push(tref);
+                    }
+                }
+                Resolved::Unknown | Resolved::Opaque => return ColumnMatch::Unknown,
+            }
+        }
+        match matches.len() {
+            0 => continue,
+            1 => return ColumnMatch::One(matches[0]),
+            _ => return ColumnMatch::Ambiguous,
+        }
+    }
+    if saw_table {
+        ColumnMatch::NotFound
+    } else {
+        ColumnMatch::Unknown
+    }
+}
+
 pub fn inspect(
     sql: &str,
     dialect: Dialect,
@@ -39,10 +137,11 @@ pub fn inspect(
     for stmt in split(sql, dialect) {
         let base = stmt.range.start;
         let parsed = parse_statement(&stmt.text, dialect);
+        let at = |span: &Range<usize>| (base + span.start)..(base + span.end);
 
         for err in &parsed.errors {
             diagnostics.push(Diagnostic {
-                span: (base + err.span.start)..(base + err.span.end),
+                span: at(&err.span),
                 severity: Severity::Error,
                 message: err.message.clone(),
                 code: "syntax-error",
@@ -60,33 +159,31 @@ pub fn inspect(
             });
         }
 
-        if parsed.is_insert_select && parsed.column_refs.iter().any(|c| c.is_star) {
-            if let Some(star) = parsed.column_refs.iter().find(|c| c.is_star) {
-                diagnostics.push(Diagnostic {
-                    span: (base + star.span.start)..(base + star.span.end),
-                    severity: Severity::Warning,
-                    message: "Avoid SELECT * in INSERT ... SELECT".to_string(),
-                    code: "insert-select-star",
-                    quick_fix: None,
-                });
-            }
+        if parsed.is_insert_select
+            && let Some(star) = parsed.column_refs.iter().find(|c| c.is_star)
+        {
+            diagnostics.push(Diagnostic {
+                span: at(&star.span),
+                severity: Severity::Warning,
+                message: "Avoid SELECT * in INSERT ... SELECT".to_string(),
+                code: "insert-select-star",
+                quick_fix: None,
+            });
         }
 
         // Check `= NULL` / `!= NULL` / `<> NULL`
         inspect_null_comparisons(&stmt.text, dialect, base, &mut diagnostics);
 
-        // Duplicate aliases
-        let mut seen_aliases: HashSet<String> = HashSet::new();
+        // Duplicate aliases (per query block)
+        let mut seen_aliases: HashSet<(usize, String)> = HashSet::new();
         for tref in &parsed.table_refs {
-            let effective = tref
-                .alias
-                .as_deref()
-                .unwrap_or(&tref.table)
-                .to_ascii_lowercase();
-            let span = tref.alias_span.as_ref().unwrap_or(&tref.table_span);
-            if !seen_aliases.insert(effective.clone()) {
+            let effective = tref.exposed_name().to_ascii_lowercase();
+            if effective.is_empty() {
+                continue;
+            }
+            if !seen_aliases.insert((tref.scope, effective.clone())) {
                 diagnostics.push(Diagnostic {
-                    span: (base + span.start)..(base + span.end),
+                    span: at(tref.exposed_span()),
                     severity: Severity::Warning,
                     message: format!("Duplicate table alias '{effective}'"),
                     code: "duplicate-alias",
@@ -96,92 +193,91 @@ pub fn inspect(
         }
 
         // Metadata-aware checks: unknown table, unknown column, ambiguous column
-        if let Some(cat) = catalog {
-            if !cat.schemas.is_empty() {
-                let mut resolved_tables: HashMap<String, Vec<String>> = HashMap::new();
-                for tref in &parsed.table_refs {
-                    if tref.is_cte {
-                        continue;
-                    }
-                    let schema_name = tref.schema.as_deref().or(default_schema);
-                    if let Some(table_meta) = find_table_in_catalog(cat, schema_name, &tref.table) {
-                        let key = tref
-                            .alias
-                            .as_deref()
-                            .unwrap_or(&tref.table)
-                            .to_ascii_lowercase();
-                        let cols = table_meta.columns.iter().map(|c| c.name.clone()).collect();
-                        resolved_tables.insert(key, cols);
-                    } else if schema_name.is_none_or(|s| {
-                        cat.schemas.iter().any(|sc| sc.name.eq_ignore_ascii_case(s))
-                    }) {
-                        diagnostics.push(Diagnostic {
-                            span: (base + tref.table_span.start)..(base + tref.table_span.end),
-                            severity: Severity::Error,
-                            message: format!("Unknown table '{}'", tref.table),
-                            code: "unknown-table",
-                            quick_fix: None,
-                        });
-                    }
-                }
+        let Some(cat) = catalog.filter(|c| !c.schemas.is_empty()) else {
+            continue;
+        };
+        let resolved = resolve_tables(&parsed, cat, default_schema);
+        for (tref, res) in parsed.table_refs.iter().zip(&resolved) {
+            if matches!(res, Resolved::Unknown) {
+                diagnostics.push(Diagnostic {
+                    span: at(&tref.table_span),
+                    severity: Severity::Error,
+                    message: format!("Unknown table '{}'", tref.table),
+                    code: "unknown-table",
+                    quick_fix: None,
+                });
+            }
+        }
 
-                for cref in &parsed.column_refs {
-                    if cref.is_star {
-                        continue;
-                    }
-                    if let Some(qual) = &cref.qualifier {
-                        let key = qual.to_ascii_lowercase();
-                        if let Some(cols) = resolved_tables.get(&key) {
-                            if !cols.iter().any(|c| c.eq_ignore_ascii_case(&cref.column)) {
-                                diagnostics.push(Diagnostic {
-                                    span: (base + cref.column_span.start)
-                                        ..(base + cref.column_span.end),
-                                    severity: Severity::Error,
-                                    message: format!("Unknown column '{}.{}'", qual, cref.column),
-                                    code: "unknown-column",
-                                    quick_fix: None,
-                                });
-                            }
-                        }
-                    } else if !resolved_tables.is_empty() {
-                        let matches: usize = resolved_tables
-                            .values()
-                            .filter(|cols| {
-                                cols.iter().any(|c| c.eq_ignore_ascii_case(&cref.column))
-                            })
-                            .count();
-                        if matches == 0 {
-                            diagnostics.push(Diagnostic {
-                                span: (base + cref.column_span.start)
-                                    ..(base + cref.column_span.end),
-                                severity: Severity::Error,
-                                message: format!("Unknown column '{}'", cref.column),
-                                code: "unknown-column",
-                                quick_fix: None,
-                            });
-                        } else if matches > 1 {
-                            diagnostics.push(Diagnostic {
-                                span: (base + cref.column_span.start)
-                                    ..(base + cref.column_span.end),
-                                severity: Severity::Warning,
-                                message: format!("Ambiguous column '{}'", cref.column),
-                                code: "ambiguous-column",
-                                quick_fix: None,
-                            });
-                        }
-                    }
+        for cref in &parsed.column_refs {
+            if cref.is_star {
+                continue;
+            }
+            if let Some(qual) = &cref.qualifier {
+                let Some(tref) = parsed.resolve_qualifier(cref.scope, qual) else {
+                    continue;
+                };
+                let ix = parsed
+                    .table_refs
+                    .iter()
+                    .position(|t| std::ptr::eq(t, tref))
+                    .unwrap_or(usize::MAX);
+                if let Some(Resolved::Columns(cols)) = resolved.get(ix)
+                    && !cols.iter().any(|c| c.eq_ignore_ascii_case(&cref.column))
+                {
+                    diagnostics.push(Diagnostic {
+                        span: at(&cref.column_span),
+                        severity: Severity::Error,
+                        message: format!("Unknown column '{}.{}'", qual, cref.column),
+                        code: "unknown-column",
+                        quick_fix: None,
+                    });
                 }
+                continue;
+            }
+            if is_select_alias_ref(&parsed, cref) {
+                continue;
+            }
+            match match_column(&parsed, &resolved, cref.scope, &cref.column) {
+                ColumnMatch::NotFound => diagnostics.push(Diagnostic {
+                    span: at(&cref.column_span),
+                    severity: Severity::Error,
+                    message: format!("Unknown column '{}'", cref.column),
+                    code: "unknown-column",
+                    quick_fix: None,
+                }),
+                ColumnMatch::Ambiguous => diagnostics.push(Diagnostic {
+                    span: at(&cref.column_span),
+                    severity: Severity::Warning,
+                    message: format!("Ambiguous column '{}'", cref.column),
+                    code: "ambiguous-column",
+                    quick_fix: None,
+                }),
+                ColumnMatch::One(_) | ColumnMatch::Unknown => {}
             }
         }
     }
     diagnostics
 }
 
-fn find_table_in_catalog<'a>(
+/// An unqualified reference outside the select list to one of its scope's
+/// select-list aliases (`SELECT x AS total ... ORDER BY total`).
+pub(crate) fn is_select_alias_ref(parsed: &ParsedStatement, cref: &crate::ColumnRef) -> bool {
+    cref.qualifier.is_none()
+        && !cref.in_select_list
+        && !cref.is_assignment_target
+        && parsed.scopes.get(cref.scope).is_some_and(|s| {
+            s.column_aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&cref.column))
+        })
+}
+
+pub(crate) fn find_table_in_catalog<'a>(
     cat: &'a Catalog,
     schema: Option<&str>,
     table: &str,
-) -> Option<&'a crate::TableMeta> {
+) -> Option<&'a TableMeta> {
     if let Some(s) = schema {
         cat.schemas
             .iter()
@@ -210,30 +306,99 @@ fn inspect_null_comparisons(
     let tokens: Vec<Token> = Lexer::new(sql, dialect)
         .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
         .collect();
+    let text = |i: usize| tokens[i].text(sql);
+    let glued = |a: usize, b: usize| tokens[a].range.end == tokens[b].range.start;
 
-    for w in tokens.windows(2) {
-        if w[0].kind == TokenKind::Punct
-            && w[1].kind == TokenKind::Word
-            && w[1].text(sql).eq_ignore_ascii_case("NULL")
-        {
-            let (replacement, msg) = match w[0].text(sql) {
-                "=" => ("IS NULL", "Use 'IS NULL' instead of '= NULL'"),
-                "!=" | "<>" => ("IS NOT NULL", "Use 'IS NOT NULL' instead of '!= NULL'"),
-                _ => continue,
-            };
-            let span = (base + w[0].range.start)..(base + w[1].range.end);
-            diagnostics.push(Diagnostic {
-                span: span.clone(),
-                severity: Severity::Warning,
-                message: msg.to_string(),
-                code: "null-comparison",
-                quick_fix: Some(QuickFix {
-                    title: format!("Replace with {replacement}"),
-                    span,
-                    replacement: replacement.to_string(),
-                }),
-            });
+    // Track `SET a = ..., b = ...` so assignments are not mistaken for comparisons.
+    let mut depth = 0usize;
+    let mut set_depth: Option<usize> = None;
+    let mut assignment_start = false;
+    let mut assignments: HashSet<usize> = HashSet::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokenKind::Punct {
+            match text(i) {
+                "(" => depth += 1,
+                ")" => {
+                    depth = depth.saturating_sub(1);
+                    if set_depth.is_some_and(|d| depth < d) {
+                        set_depth = None;
+                    }
+                }
+                "," if set_depth == Some(depth) => assignment_start = true,
+                "=" if set_depth == Some(depth) && assignment_start => {
+                    assignments.insert(i);
+                    assignment_start = false;
+                }
+                _ => {}
+            }
+            continue;
         }
+        if tok.kind == TokenKind::Word {
+            let w = text(i).to_ascii_uppercase();
+            let prev = (i > 0).then(|| text(i - 1).to_ascii_uppercase());
+            match w.as_str() {
+                "SET" => {
+                    set_depth = Some(depth);
+                    assignment_start = true;
+                    continue;
+                }
+                // MySQL `ON DUPLICATE KEY UPDATE a = 1`
+                "UPDATE" if prev.as_deref() == Some("KEY") => {
+                    set_depth = Some(depth);
+                    assignment_start = true;
+                    continue;
+                }
+                "WHERE" | "FROM" | "RETURNING" | "LIMIT" | "ORDER" | "SELECT" | "VALUES"
+                    if set_depth == Some(depth) =>
+                {
+                    set_depth = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for i in 1..tokens.len() {
+        if !(tokens[i].kind == TokenKind::Word && text(i).eq_ignore_ascii_case("NULL")) {
+            continue;
+        }
+        let op_end = i - 1;
+        if tokens[op_end].kind != TokenKind::Punct {
+            continue;
+        }
+        // Gather the operator characters glued together before NULL.
+        let mut op_start = op_end;
+        while op_start > 0
+            && tokens[op_start - 1].kind == TokenKind::Punct
+            && glued(op_start - 1, op_start)
+            && matches!(text(op_start - 1), "!" | "<" | ">" | "=" | ":")
+        {
+            op_start -= 1;
+        }
+        let op: String = (op_start..=op_end).map(text).collect();
+        let (replacement, msg) = match op.as_str() {
+            "=" | "==" => {
+                if assignments.contains(&op_end) {
+                    continue;
+                }
+                ("IS NULL", "Use 'IS NULL' instead of '= NULL'")
+            }
+            "!=" => ("IS NOT NULL", "Use 'IS NOT NULL' instead of '!= NULL'"),
+            "<>" => ("IS NOT NULL", "Use 'IS NOT NULL' instead of '<> NULL'"),
+            _ => continue,
+        };
+        let span = (base + tokens[op_start].range.start)..(base + tokens[i].range.end);
+        diagnostics.push(Diagnostic {
+            span: span.clone(),
+            severity: Severity::Warning,
+            message: msg.to_string(),
+            code: "null-comparison",
+            quick_fix: Some(QuickFix {
+                title: format!("Replace with {replacement}"),
+                span,
+                replacement: replacement.to_string(),
+            }),
+        });
     }
 }
 
@@ -328,5 +493,201 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == "missing-where"));
         let null_diag = diags.iter().find(|d| d.code == "null-comparison").unwrap();
         assert_eq!(null_diag.quick_fix.as_ref().unwrap().replacement, "IS NULL");
+    }
+
+    fn codes(sql: &str, d: Dialect, cat: Option<&Catalog>) -> Vec<(&'static str, String)> {
+        inspect(sql, d, cat, Some("public"))
+            .into_iter()
+            .map(|x| (x.code, sql[x.span].to_string()))
+            .collect()
+    }
+
+    fn apply_null_fix(sql: &str) -> String {
+        let diags = inspect(sql, Dialect::Postgres, None, None);
+        let fix = diags
+            .iter()
+            .find(|d| d.code == "null-comparison")
+            .and_then(|d| d.quick_fix.clone())
+            .expect("null-comparison fix");
+        let mut out = sql.to_string();
+        out.replace_range(fix.span, &fix.replacement);
+        out
+    }
+
+    #[test]
+    fn null_comparison_fixes_multi_char_operators() {
+        assert_eq!(
+            apply_null_fix("SELECT * FROM users WHERE name != NULL"),
+            "SELECT * FROM users WHERE name IS NOT NULL"
+        );
+        assert_eq!(
+            apply_null_fix("SELECT * FROM users WHERE name <> NULL"),
+            "SELECT * FROM users WHERE name IS NOT NULL"
+        );
+        assert_eq!(
+            apply_null_fix("SELECT * FROM users WHERE name = NULL"),
+            "SELECT * FROM users WHERE name IS NULL"
+        );
+        // `>=`, `<=` and MySQL `<=>` are not rewritten.
+        for sql in [
+            "SELECT 1 WHERE a >= NULL",
+            "SELECT 1 WHERE a <= NULL",
+            "SELECT 1 WHERE a <=> NULL",
+        ] {
+            assert!(
+                inspect(sql, Dialect::MySql, None, None)
+                    .iter()
+                    .all(|d| d.code != "null-comparison"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_assignments_are_not_null_comparisons() {
+        let n = |sql: &str, d: Dialect| {
+            inspect(sql, d, None, None)
+                .iter()
+                .filter(|x| x.code == "null-comparison")
+                .count()
+        };
+        assert_eq!(
+            n(
+                "UPDATE users SET name = NULL WHERE id = 1",
+                Dialect::Postgres
+            ),
+            0
+        );
+        assert_eq!(
+            n("UPDATE users SET id = 1, name = NULL", Dialect::Postgres),
+            0
+        );
+        assert_eq!(
+            n(
+                "UPDATE users SET name = NULL WHERE name = NULL",
+                Dialect::Postgres
+            ),
+            1
+        );
+        assert_eq!(
+            n(
+                "UPDATE users SET name = (SELECT 1 WHERE x = NULL)",
+                Dialect::Postgres
+            ),
+            1
+        );
+        assert_eq!(
+            n(
+                "INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE name = NULL",
+                Dialect::MySql
+            ),
+            0
+        );
+        assert_eq!(n("SET @x = NULL", Dialect::MySql), 0);
+    }
+
+    #[test]
+    fn no_false_positives_around_subqueries() {
+        let cat = sample_catalog();
+        for sql in [
+            "SELECT * FROM users",
+            "SELECT count(*) FROM users",
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders) AND name = 'x'",
+            "SELECT (SELECT max(id) FROM orders) AS m FROM users",
+            "SELECT * FROM users WHERE id IN (SELECT id FROM users)",
+            "SELECT id AS x FROM users ORDER BY x",
+            "SELECT count(*) total FROM users",
+            "SELECT id FROM users WHERE id = 1 AND name::text = 'a'",
+            "SELECT * FROM users FOR UPDATE",
+            "CREATE TABLE z (b int REFERENCES users ON DELETE CASCADE)",
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)",
+            "SELECT id FROM users UNION SELECT id FROM users",
+            "SELECT extract(year FROM id) FROM users",
+            "INSERT INTO users (id, name) SELECT id, name FROM users ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name",
+        ] {
+            let d = codes(sql, Dialect::Postgres, Some(&cat));
+            assert!(d.is_empty(), "{sql}: {d:?}");
+        }
+        let d = codes(
+            "INSERT INTO users (id) VALUES (1) ON DUPLICATE KEY UPDATE id = 2",
+            Dialect::MySql,
+            Some(&cat),
+        );
+        assert!(d.is_empty(), "{d:?}");
+        // Real problems inside subqueries are still found.
+        let d = codes(
+            "SELECT * FROM users WHERE id IN (SELECT nope FROM orders)",
+            Dialect::Postgres,
+            Some(&cat),
+        );
+        assert_eq!(d, vec![("unknown-column", "nope".to_string())]);
+    }
+
+    #[test]
+    fn cte_columns_are_known() {
+        let cat = sample_catalog();
+        let d = codes(
+            "WITH c AS (SELECT 1 AS x) SELECT x FROM c JOIN users ON true",
+            Dialect::Postgres,
+            Some(&cat),
+        );
+        assert!(d.is_empty(), "{d:?}");
+        let d = codes(
+            "WITH c (a, b) AS (SELECT 1, 2) SELECT c.a, b FROM c",
+            Dialect::Postgres,
+            Some(&cat),
+        );
+        assert!(d.is_empty(), "{d:?}");
+        let d = codes(
+            "WITH c AS (SELECT id FROM users) SELECT c.id, c.nope FROM c",
+            Dialect::Postgres,
+            Some(&cat),
+        );
+        assert_eq!(d, vec![("unknown-column", "nope".to_string())]);
+    }
+
+    #[test]
+    fn catalog_default_schema_is_used() {
+        let col = |n: &str| ColumnMeta {
+            name: n.to_string(),
+            type_name: "int".to_string(),
+            nullable: true,
+            primary_key: false,
+        };
+        let cat = Catalog {
+            default_schema: Some("app".to_string()),
+            schemas: vec![
+                SchemaMeta {
+                    name: "audit".to_string(),
+                    tables: Some(vec![TableMeta {
+                        name: "users".to_string(),
+                        view: false,
+                        columns: vec![col("id")],
+                    }]),
+                },
+                SchemaMeta {
+                    name: "app".to_string(),
+                    tables: Some(vec![TableMeta {
+                        name: "users".to_string(),
+                        view: false,
+                        columns: vec![col("id"), col("email")],
+                    }]),
+                },
+            ],
+        };
+        let d = inspect(
+            "SELECT email FROM users",
+            Dialect::Postgres,
+            Some(&cat),
+            None,
+        );
+        assert!(d.is_empty(), "{d:?}");
+        let d = inspect(
+            "SELECT email FROM audit.users",
+            Dialect::Postgres,
+            Some(&cat),
+            None,
+        );
+        assert!(d.iter().any(|x| x.code == "unknown-column"), "{d:?}");
     }
 }

@@ -86,6 +86,9 @@ pub struct QuerySettings {
     pub confirm_production_writes: bool,
     /// New consoles start in manual-transaction mode.
     pub manual_transactions: bool,
+    /// Saving an edited row also checks the edited columns still hold the
+    /// values that were loaded (optimistic locking).
+    pub detect_concurrent_changes: bool,
 }
 
 impl Default for QuerySettings {
@@ -95,6 +98,7 @@ impl Default for QuerySettings {
             confirm_dangerous: true,
             confirm_production_writes: true,
             manual_transactions: false,
+            detect_concurrent_changes: true,
         }
     }
 }
@@ -128,6 +132,33 @@ impl Default for SshSettings {
     }
 }
 
+/// AI assistant. Off until the user turns it on; the API key lives in the
+/// keychain, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub model: String,
+    /// `low` | `medium` | `high`.
+    pub effort: String,
+    /// Allow requests while connected to a Production connection.
+    pub allow_production: bool,
+    /// Send table and column names as context (never row data).
+    pub send_schema: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "claude-opus-5-5".into(),
+            effort: "medium".into(),
+            allow_production: false,
+            send_schema: true,
+        }
+    }
+}
+
 /// Main window size, restored on the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
@@ -145,6 +176,7 @@ pub struct Settings {
     pub query: QuerySettings,
     pub history: HistorySettings,
     pub ssh: SshSettings,
+    pub ai: AiSettings,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowState>,
 }
@@ -155,13 +187,21 @@ impl Settings {
     }
 
     /// Load settings; a missing file gives the defaults, a damaged one too
-    /// (with the reason, so the app can tell the user).
+    /// (with the reason, so the app can tell the user). A damaged file is
+    /// first copied to `settings.toml.bak`, since the next save replaces it.
     pub fn load(path: &Path) -> (Self, Option<String>) {
         match fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
                 Ok(settings) => (settings.sanitized(), None),
                 Err(e) => {
-                    let message = format!("{}: {e}", path.display());
+                    let message = match crate::store::backup_damaged(path) {
+                        Some(bak) => format!(
+                            "{}: {e} (a copy was kept in {})",
+                            path.display(),
+                            bak.display()
+                        ),
+                        None => format!("{}: {e}", path.display()),
+                    };
                     tracing::warn!("ignoring {message}");
                     (Self::default(), Some(message))
                 }
@@ -178,6 +218,14 @@ impl Settings {
         a.editor_font_size = clamp_or(a.editor_font_size, 8.0, 32.0, 13.0);
         a.editor_font_family = a.editor_font_family.trim().to_owned();
         self.query.open_table_limit = self.query.open_table_limit.clamp(1, 1_000_000);
+        let ai = &mut self.ai;
+        ai.model = ai.model.trim().to_owned();
+        if ai.model.is_empty() {
+            ai.model = AiSettings::default().model;
+        }
+        if !matches!(ai.effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+            ai.effort = AiSettings::default().effort;
+        }
         if let Some(w) = &mut self.window {
             w.width = clamp_or(w.width, 640.0, 10_000.0, 1280.0);
             w.height = clamp_or(w.height, 400.0, 10_000.0, 800.0);
@@ -238,7 +286,13 @@ mod tests {
         fs::write(&path, "appearance = 5").unwrap();
         let (s, err) = Settings::load(&path);
         assert_eq!(s, Settings::default());
-        assert!(err.is_some());
+        assert!(err.unwrap().contains("settings.toml.bak"));
+        // The damaged file survives the next save in the backup.
+        s.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("settings.toml.bak")).unwrap(),
+            "appearance = 5"
+        );
     }
 
     #[test]

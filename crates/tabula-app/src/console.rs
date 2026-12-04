@@ -32,6 +32,7 @@ use crate::connections::Source;
 use crate::databases::Databases;
 use crate::edit::{Change, ChangeKind};
 use crate::history::QueryHistory;
+use crate::inspections::SqlCodeActions;
 use crate::metadata::dialect_of;
 use crate::results::{ResultsEvent, ResultsPanel};
 use crate::runtime;
@@ -60,6 +61,9 @@ struct Planned {
     /// Byte offset of the statement in the editor text, if it came from there.
     offset: Option<usize>,
     kind: StatementKind,
+    /// Runs after the others even when one of them failed (e.g. the
+    /// ROLLBACK that undoes an EXPLAIN ANALYZE).
+    cleanup: bool,
 }
 
 struct Running {
@@ -86,6 +90,8 @@ pub struct ConsoleTab {
     tx_mode: TxMode,
     in_transaction: bool,
     running: Option<Running>,
+    /// Debounced re-inspection after an edit.
+    inspect_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -117,6 +123,10 @@ impl ConsoleTab {
                 .default_value(text);
             editor.lsp_mut().completion_provider =
                 Some(Rc::new(SqlCompletion::new(completion.clone())));
+            editor
+                .lsp_mut()
+                .code_action_providers
+                .push(Rc::new(SqlCodeActions::new(completion.clone())));
             // Paint the characters that actually matched (matching is not
             // only by prefix).
             editor.lsp_mut().set_completion_highlighter(Rc::new(
@@ -149,8 +159,18 @@ impl ConsoleTab {
                     } => {
                         this.save_edits(*set_ix, table.clone(), changes.clone(), window, cx);
                     }
-                    ResultsEvent::ReloadServer { set_ix: _, sql } => {
-                        this.run_sql(sql.clone(), window, cx);
+                    ResultsEvent::ReloadServer { sql, count_sql } => {
+                        let dialect = this.dialect();
+                        let plan = std::iter::once(sql.clone())
+                            .chain(count_sql.clone())
+                            .map(|sql| Planned {
+                                kind: tabula_sql::analyze(&sql, dialect).kind,
+                                cleanup: false,
+                                sql,
+                                offset: None,
+                            })
+                            .collect();
+                        this.execute(plan, window, cx);
                     }
                 },
             ),
@@ -168,7 +188,10 @@ impl ConsoleTab {
                             this.run_statement(window, cx);
                         }
                     }
-                    InputEvent::Change => cx.emit(ConsoleEvent::TextChanged),
+                    InputEvent::Change => {
+                        this.schedule_inspect(cx);
+                        cx.emit(ConsoleEvent::TextChanged);
+                    }
                     _ => {}
                 },
             ),
@@ -193,8 +216,10 @@ impl ConsoleTab {
             },
             in_transaction: false,
             running: None,
+            inspect_task: None,
             _subscriptions: subscriptions,
         };
+        this.schedule_inspect(cx);
         // Consoles opened after the database list loaded get no change
         // notification: fill the picker now.
         this.sync_database_picker(window, cx);
@@ -407,6 +432,96 @@ impl ConsoleTab {
         self.run_statements(statements, window, cx);
     }
 
+    /// Rename the alias or CTE under the cursor across its statement.
+    pub fn rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.dialect();
+        let (sql, offset) = {
+            let e = self.editor.read(cx);
+            (e.value().to_string(), e.cursor())
+        };
+        let current = match tabula_sql::resolve_target_at(&sql, offset, dialect) {
+            Some(tabula_sql::NavigationTarget::Alias { name, .. }) => name,
+            Some(tabula_sql::NavigationTarget::Table { table, .. })
+                if tabula_sql::rename_alias_or_cte(&sql, offset, "__probe__", dialect)
+                    .is_some() =>
+            {
+                table // a CTE name
+            }
+            _ => {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::warning(
+                        "Put the cursor on a table alias or a CTE name to rename it.",
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
+        let input = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).default_value(current.clone())
+        });
+        let editor = self.editor.clone();
+        let apply = move |input: &Entity<gpui_kit::component::input::InputState>,
+                          window: &mut Window,
+                          cx: &mut App| {
+            let new_name = input.read(cx).value().trim().to_string();
+            if new_name.is_empty() {
+                return;
+            }
+            let renamed = tabula_sql::rename_alias_or_cte(&sql, offset, &new_name, dialect);
+            if let Some(renamed) = renamed {
+                editor.update(cx, |e, cx| e.replace_all(renamed, window, cx));
+            }
+            window.close_dialog(cx);
+        };
+        let field = input.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            field.update(cx, |i, cx| i.focus(window, cx));
+            let ok_input = field.clone();
+            let apply = apply.clone();
+            dialog
+                .title(format!("Rename “{current}”"))
+                .w(px(380.))
+                .child(gpui_kit::component::input::Input::new(&field))
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("rename-ok")
+                            .small()
+                            .primary()
+                            .label("Rename")
+                            .on_click(move |_, window, cx| apply(&ok_input, window, cx)),
+                    ),
+                )
+        });
+    }
+
+    /// Re-run the inspections shortly after the last keystroke.
+    fn schedule_inspect(&mut self, cx: &mut Context<Self>) {
+        self.inspect_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            this.update(cx, |this, cx| {
+                let (editor, target) = (this.editor.clone(), this.completion.clone());
+                crate::inspections::refresh_diagnostics(&editor, &target, cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// The selection, or the statement under the cursor.
+    pub fn current_statement(&self, cx: &App) -> Option<String> {
+        let editor = self.editor.read(cx);
+        let text = editor.value().to_string();
+        let selection = editor.selected_range();
+        if !selection.is_empty() {
+            return Some(text[selection].trim().to_owned()).filter(|s| !s.is_empty());
+        }
+        tabula_sql::statement_at(&text, editor.cursor(), self.dialect())
+            .map(|s| s.text.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// Run every statement in the editor.
     pub fn run_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.dismiss_lsp_overlays(cx));
@@ -422,20 +537,33 @@ impl ConsoleTab {
         self.editor.update(cx, |e, cx| {
             let text = e.value().to_string();
             let sel = e.selected_range();
+            // `replace_all` / `replace` keep the edit in the undo history.
             if sel.is_empty() {
                 let formatted = tabula_sql::format_sql(&text, dialect, &opts);
-                e.set_value(formatted, window, cx);
+                if formatted != text {
+                    e.replace_all(formatted, window, cx);
+                }
             } else {
                 let formatted = tabula_sql::format_sql(&text[sel.clone()], dialect, &opts);
-                let mut updated = text;
-                updated.replace_range(sel, &formatted);
-                e.set_value(updated, window, cx);
+                if formatted != text[sel] {
+                    e.replace(formatted, window, cx);
+                }
             }
         });
     }
 
     /// Run EXPLAIN on the statement under the cursor.
     pub fn explain_statement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explain(false, window, cx);
+    }
+
+    /// EXPLAIN ANALYZE: PostgreSQL runs the statement inside a transaction
+    /// (or savepoint) that is always rolled back.
+    pub fn explain_analyze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explain(true, window, cx);
+    }
+
+    fn explain(&mut self, analyze: bool, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = self.dialect();
         let driver_kind = match dialect {
             tabula_sql::Dialect::Postgres | tabula_sql::Dialect::Generic => {
@@ -448,8 +576,29 @@ impl ConsoleTab {
         let text = editor.value().to_string();
         let cursor = editor.cursor();
         if let Some(stmt) = tabula_sql::statement_at(&text, cursor, dialect) {
-            let explain = tabula_drivers::explain::explain_sql(&stmt.text, driver_kind, false);
-            self.run_sql(explain, window, cx);
+            let script = tabula_drivers::explain::explain_script(
+                &stmt.text,
+                driver_kind,
+                tabula_drivers::explain::ExplainOptions {
+                    analyze,
+                    in_transaction: self.in_transaction,
+                },
+            );
+            let step = |sql: String, cleanup: bool| Planned {
+                kind: tabula_sql::analyze(&sql, dialect).kind,
+                sql,
+                offset: None,
+                cleanup,
+            };
+            let plan: Vec<Planned> = script
+                .setup
+                .into_iter()
+                .map(|s| step(s, false))
+                .chain(std::iter::once(step(script.explain, false)))
+                .chain(script.cleanup.into_iter().map(|s| step(s, true)))
+                .collect();
+            self.results.update(cx, |r, _| r.expect_plan(driver_kind));
+            self.execute(plan, window, cx);
         }
     }
 
@@ -461,6 +610,7 @@ impl ConsoleTab {
                 sql,
                 offset: None,
                 kind,
+                cleanup: false,
             }],
             window,
             cx,
@@ -483,6 +633,7 @@ impl ConsoleTab {
             sql: sql.to_owned(),
             offset: None,
             kind,
+            cleanup: false,
         }];
         self.execute_now(plan, false, window, cx);
     }
@@ -543,6 +694,7 @@ impl ConsoleTab {
                 sql: s.text,
                 offset: Some(s.range.start),
                 kind: analysis.kind,
+                cleanup: false,
             });
         }
         if production && writes > 0 && warnings.is_empty() {
@@ -952,6 +1104,8 @@ async fn run_plan(
         }
     };
 
+    let (plan, cleanup): (Vec<_>, Vec<_>) = plan.into_iter().partition(|p| !p.cleanup);
+    let result: Result<(), (Error, Option<usize>)> = async {
     for planned in plan {
         if stop.load(Ordering::SeqCst) {
             return Err((Error::Cancelled, None));
@@ -1022,6 +1176,29 @@ async fn run_plan(
         }
     }
     Ok(())
+    }
+    .await;
+
+    // Cleanup statements always run; their errors matter only if the
+    // statements before them succeeded.
+    for planned in cleanup {
+        let outcome = execute_one(&this, &session, &planned.sql, cx).await;
+        if let (Ok(_), StatementKind::Transaction(tx)) = (&outcome, planned.kind) {
+            this.update(cx, |t, cx| {
+                match tx {
+                    TxControl::Begin => t.in_transaction = true,
+                    TxControl::Commit | TxControl::Rollback => t.in_transaction = false,
+                    TxControl::Savepoint => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        }
+        if result.is_ok() {
+            outcome.map_err(fail_at(None))?;
+        }
+    }
+    result
 }
 
 /// Run one statement, streaming its events into the results panel. Returns

@@ -10,15 +10,16 @@ use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
 use tabula_core::{
     CancelHandle, Column, ColumnInfo, Connection, ConnectionConfig, Driver, DriverKind, Error,
-    QueryError, QueryEvent, QueryStream, Result, Row, SslMode, TableInfo, TableKind,
+    QueryError, QueryEvent, QueryStream, Result, Row, SslMode, TableInfo, TableKind, Value,
 };
 use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::error::{ErrorPosition, SqlState};
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{CancelToken, Client, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use values::PgValue;
+use values::{PgParam, PgValue};
 
 /// Rows are flushed to the UI at least this often while a query streams.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
@@ -152,13 +153,27 @@ impl Connection for PostgresConnection {
     }
 
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream> {
+        self.execute_with_params(sql, &[], batch_size).await
+    }
+
+    /// `$1..$n` parameters, typed by the server from their context (add a
+    /// cast such as `$1::date` where the context does not tell).
+    async fn execute_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        batch_size: usize,
+    ) -> Result<QueryStream> {
         let client = self.client.clone();
         let sql = sql.to_owned();
+        let params = params.to_vec();
         let (mut tx, rx) = mpsc::channel(2);
 
         tokio::spawn(async move {
             let started = Instant::now();
-            if let Err(e) = stream_query(&client, &sql, batch_size.max(1), &mut tx, started).await {
+            if let Err(e) =
+                stream_query(&client, &sql, &params, batch_size.max(1), &mut tx, started).await
+            {
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -207,7 +222,7 @@ impl Connection for PostgresConnection {
             )
             .await
             .map_err(map_error)?;
-        Ok(rows
+        let columns = rows
             .iter()
             .map(|r| ColumnInfo {
                 table: r.get(0),
@@ -217,7 +232,8 @@ impl Connection for PostgresConnection {
                 primary_key: r.get(4),
                 foreign_key: None,
             })
-            .collect())
+            .collect();
+        Ok(crate::with_foreign_keys(self, schema, columns).await)
     }
 
     async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
@@ -332,6 +348,7 @@ impl Connection for PostgresConnection {
 async fn stream_query(
     client: &Client,
     sql: &str,
+    params: &[Value],
     batch_size: usize,
     tx: &mut mpsc::Sender<Result<QueryEvent>>,
     started: Instant,
@@ -349,8 +366,16 @@ async fn stream_query(
         return Ok(());
     }
 
+    let expected = statement.params().len();
+    if params.len() != expected {
+        return Err(Error::Query(QueryError::new(format!(
+            "the statement expects {expected} parameter(s) but {} were given",
+            params.len()
+        ))));
+    }
+    let bound: Vec<PgParam<'_>> = params.iter().map(PgParam).collect();
     let rows = client
-        .query_raw(&statement, Vec::<String>::new())
+        .query_raw(&statement, bound.iter().map(|p| p as &dyn ToSql))
         .await
         .map_err(map_error)?;
     let mut rows = std::pin::pin!(rows);

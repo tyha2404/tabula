@@ -17,7 +17,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use tabula_core::{
     CancelHandle, ColumnInfo, Connection, ConnectionConfig, DriverKind, Error, QueryStream, Result,
-    SshAuth, SshConfig, TableInfo,
+    SshAuth, SshConfig, TableInfo, Value,
 };
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -398,6 +398,17 @@ impl Connection for Tunneled {
 
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream> {
         self.inner.execute(sql, batch_size).await
+    }
+
+    async fn execute_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        batch_size: usize,
+    ) -> Result<QueryStream> {
+        self.inner
+            .execute_with_params(sql, params, batch_size)
+            .await
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {

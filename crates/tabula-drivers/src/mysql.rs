@@ -174,13 +174,30 @@ impl Connection for MySqlConnection {
     }
 
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream> {
+        self.execute_with_params(sql, &[], batch_size).await
+    }
+
+    /// `?` placeholders, bound through a server-side prepared statement
+    /// (binary protocol). Without parameters the statement runs as plain
+    /// text, so statements that cannot be prepared still work.
+    async fn execute_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+        batch_size: usize,
+    ) -> Result<QueryStream> {
+        let bound = params
+            .iter()
+            .map(to_mysql_value)
+            .collect::<Result<Vec<_>>>()?;
         let conn = self.conn.clone().lock_owned().await;
         let sql = sql.to_owned();
         let (mut tx, rx) = mpsc::channel(2);
         tokio::spawn(async move {
             let mut conn = conn;
             let started = Instant::now();
-            if let Err(e) = stream_query(&mut conn, &sql, batch_size.max(1), &mut tx, started).await
+            if let Err(e) =
+                stream_query(&mut conn, &sql, bound, batch_size.max(1), &mut tx, started).await
             {
                 let _ = tx.send(Err(e)).await;
             }
@@ -206,17 +223,18 @@ impl Connection for MySqlConnection {
     }
 
     async fn list_columns(&self, schema: &str) -> Result<Vec<ColumnInfo>> {
-        let mut conn = self.conn.lock().await;
-        let rows: Vec<(String, String, String, String, String)> = conn
-            .exec(
+        let rows: Vec<(String, String, String, String, String)> = {
+            let mut conn = self.conn.lock().await;
+            exec_closing(
+                &mut conn,
                 "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY
                  FROM information_schema.COLUMNS
                  WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION",
                 (schema,),
             )
-            .await
-            .map_err(map_error)?;
-        Ok(rows
+            .await?
+        };
+        let columns = rows
             .into_iter()
             .map(|(table, name, type_name, nullable, key)| ColumnInfo {
                 table,
@@ -226,23 +244,23 @@ impl Connection for MySqlConnection {
                 primary_key: key == "PRI",
                 foreign_key: None,
             })
-            .collect())
+            .collect();
+        Ok(crate::with_foreign_keys(self, schema, columns).await)
     }
 
     async fn list_foreign_keys(&self, schema: &str) -> Result<Vec<tabula_core::ForeignKeyInfo>> {
         let mut conn = self.conn.lock().await;
-        let rows: Vec<(String, String, String, String, String, String)> = conn
-            .exec(
-                "SELECT constraint_name, table_name, column_name,
-                        referenced_table_schema, referenced_table_name, referenced_column_name
-                 FROM information_schema.key_column_usage
-                 WHERE table_schema = ?
-                   AND referenced_table_name IS NOT NULL
-                 ORDER BY table_name, ordinal_position",
-                (schema,),
-            )
-            .await
-            .map_err(map_error)?;
+        let rows: Vec<(String, String, String, String, String, String)> = exec_closing(
+            &mut conn,
+            "SELECT constraint_name, table_name, column_name,
+                    referenced_table_schema, referenced_table_name, referenced_column_name
+             FROM information_schema.key_column_usage
+             WHERE table_schema = ?
+               AND referenced_table_name IS NOT NULL
+             ORDER BY table_name, constraint_name, ordinal_position",
+            (schema,),
+        )
+        .await?;
         Ok(rows
             .into_iter()
             .map(
@@ -280,14 +298,13 @@ impl Connection for MySqlConnection {
 
     async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
         let mut conn = self.conn.lock().await;
-        let rows: Vec<(String, String)> = conn
-            .exec(
-                "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
-                (schema,),
-            )
-            .await
-            .map_err(map_error)?;
+        let rows: Vec<(String, String)> = exec_closing(
+            &mut conn,
+            "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+            (schema,),
+        )
+        .await?;
         Ok(rows
             .into_iter()
             .map(|(name, kind)| TableInfo {
@@ -311,14 +328,84 @@ impl Connection for MySqlConnection {
     }
 }
 
+/// A bind parameter for the binary protocol. Exact decimals and text travel
+/// as strings; the server converts them to the column type.
+fn to_mysql_value(v: &Value) -> Result<mysql_async::Value> {
+    use mysql_async::Value as My;
+    Ok(match v {
+        Value::Null => My::NULL,
+        Value::Bool(b) => My::Int(i64::from(*b)),
+        Value::Int(i) => My::Int(*i),
+        Value::Float(f) => My::Double(*f),
+        Value::Decimal(s) | Value::Text(s) | Value::Json(s) => My::Bytes(s.clone().into_bytes()),
+        Value::Bytes(b) => My::Bytes(b.clone()),
+        Value::Unsupported(ty) => {
+            return Err(Error::Query(QueryError::new(format!(
+                "cannot bind a value of unsupported type {ty}"
+            ))));
+        }
+    })
+}
+
 async fn stream_query(
     conn: &mut Conn,
     sql: &str,
+    params: Vec<mysql_async::Value>,
     batch_size: usize,
     tx: &mut mpsc::Sender<Result<QueryEvent>>,
     started: Instant,
 ) -> Result<()> {
-    let mut result = conn.query_iter(sql).await.map_err(map_error)?;
+    if params.is_empty() {
+        let result = conn.query_iter(sql).await.map_err(map_error)?;
+        return stream_result(result, batch_size, tx, started).await;
+    }
+    // Prepare explicitly: mysql_async drops the whole connection when it
+    // detects a parameter count mismatch itself, and with the statement
+    // cache disabled it never closes statements prepared from a `&str`.
+    let stmt = conn.prep(sql).await.map_err(map_error)?;
+    let outcome = if usize::from(stmt.num_params()) != params.len() {
+        Err(Error::Query(QueryError::new(format!(
+            "the statement expects {} parameter(s) but {} were given",
+            stmt.num_params(),
+            params.len()
+        ))))
+    } else {
+        match conn
+            .exec_iter(&stmt, mysql_async::Params::Positional(params))
+            .await
+        {
+            Ok(result) => stream_result(result, batch_size, tx, started).await,
+            Err(e) => Err(map_error(e)),
+        }
+    };
+    if let Err(e) = conn.close(stmt).await {
+        tracing::debug!("cannot close prepared statement: {e}");
+    }
+    outcome
+}
+
+/// Run a prepared metadata query and close the statement afterwards (the
+/// statement cache is disabled, so `exec` with a `&str` would leak it on the
+/// server until the session ends).
+async fn exec_closing<T, P>(conn: &mut Conn, sql: &str, params: P) -> Result<Vec<T>>
+where
+    T: mysql_async::prelude::FromRow + Send + 'static,
+    P: Into<mysql_async::Params> + Send,
+{
+    let stmt = conn.prep(sql).await.map_err(map_error)?;
+    let rows = conn.exec(&stmt, params).await.map_err(map_error);
+    if let Err(e) = conn.close(stmt).await {
+        tracing::debug!("cannot close prepared statement: {e}");
+    }
+    rows
+}
+
+async fn stream_result<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+    batch_size: usize,
+    tx: &mut mpsc::Sender<Result<QueryEvent>>,
+    started: Instant,
+) -> Result<()> {
     let columns: Vec<mysql_async::Column> = result.columns_ref().to_vec();
     let event = QueryEvent::Columns(
         columns
@@ -375,22 +462,56 @@ async fn stream_query(
     Ok(())
 }
 
-/// Decode a text-protocol value using its column metadata.
+/// Fractional seconds as the text protocol prints them: `decimals` digits.
+fn fraction(micros: u32, decimals: u8) -> String {
+    let digits = usize::from(decimals.min(6));
+    if digits == 0 {
+        return String::new();
+    }
+    let mut s = format!(".{micros:06}");
+    s.truncate(1 + digits);
+    s
+}
+
+/// Decode a value using its column metadata. The text protocol sends every
+/// value as bytes; the binary protocol (prepared statements) sends typed
+/// numbers and dates, formatted here the way the text protocol would.
 fn decode(value: Option<mysql_async::Value>, column: &mysql_async::Column) -> Value {
     use mysql_async::Value as My;
     let bytes = match value {
         None | Some(My::NULL) => return Value::Null,
         Some(My::Bytes(b)) => b,
-        // Not produced by the text protocol, but handle them anyway.
         Some(My::Int(i)) => return Value::Int(i),
         Some(My::UInt(u)) => {
             return i64::try_from(u)
                 .map(Value::Int)
                 .unwrap_or(Value::Decimal(u.to_string()));
         }
-        Some(My::Float(f)) => return Value::Float(f.into()),
+        // Shortest decimal form of the f32, not its widened binary value
+        // (`FLOAT` 1.1 is 1.1, not 1.100000023841858).
+        Some(My::Float(f)) => {
+            return Value::Float(f.to_string().parse().unwrap_or(f64::from(f)));
+        }
         Some(My::Double(f)) => return Value::Float(f),
-        Some(other) => return Value::Text(other.as_sql(true).trim_matches('\'').to_owned()),
+        Some(My::Date(y, mo, d, h, mi, s, us)) => {
+            return Value::Text(match column.column_type() {
+                ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => {
+                    format!("{y:04}-{mo:02}-{d:02}")
+                }
+                _ => format!(
+                    "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
+                    fraction(us, column.decimals())
+                ),
+            });
+        }
+        Some(My::Time(negative, days, h, mi, s, us)) => {
+            let hours = u64::from(days) * 24 + u64::from(h);
+            return Value::Text(format!(
+                "{}{hours:02}:{mi:02}:{s:02}{}",
+                if negative { "-" } else { "" },
+                fraction(us, column.decimals())
+            ));
+        }
     };
 
     let text = || String::from_utf8_lossy(&bytes).into_owned();

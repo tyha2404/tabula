@@ -73,6 +73,7 @@ impl History {
                 return history;
             }
         };
+        let mut damaged = Vec::new();
         for line in BufReader::new(file).lines() {
             let Ok(line) = line else { break };
             if line.trim().is_empty() {
@@ -81,7 +82,22 @@ impl History {
             history.lines_on_disk += 1;
             match serde_json::from_str(&line) {
                 Ok(entry) => history.entries.push(entry),
-                Err(e) => tracing::debug!("skipping history line: {e}"),
+                Err(e) => {
+                    tracing::debug!("skipping history line: {e}");
+                    damaged.push(line);
+                }
+            }
+        }
+        // Compaction rewrites the file from parsed entries only: keep the
+        // lines it would drop in `history.jsonl.bak` (replaced on each load
+        // that finds damaged lines).
+        if !damaged.is_empty() {
+            let bak = crate::store::backup_path(path);
+            let mut text = damaged.join("\n");
+            text.push('\n');
+            match fs::write(&bak, text) {
+                Ok(()) => crate::store::restrict_permissions(&bak),
+                Err(e) => tracing::warn!("cannot write {}: {e}", bak.display()),
             }
         }
         let excess = history.entries.len().saturating_sub(MAX_ENTRIES);
@@ -245,6 +261,11 @@ mod tests {
         let back = History::load(&path);
         assert_eq!(back.entries(), h.entries());
         assert_eq!(back.entries()[1].sql, "SELECT 'multi\nline'");
+        // The damaged line is kept aside, since compaction would drop it.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("history.jsonl.bak")).unwrap(),
+            "{\"at\": 9, \"sql\": \"SEL\n"
+        );
     }
 
     #[test]

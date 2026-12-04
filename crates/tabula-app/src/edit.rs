@@ -397,9 +397,16 @@ pub async fn collect(conn: &dyn Connection, sql: &str) -> Result<(Vec<Row>, Opti
 pub async fn apply_change(conn: &dyn Connection, change: &Change) -> Result<Option<Row>, Error> {
     let (rows, affected) = collect(conn, &change.sql).await?;
     let mismatch = |what: &str, n: u64| {
-        Error::Unsupported(format!(
-            "{what} matched {n} rows instead of 1 (is the primary key in the metadata current?)"
-        ))
+        Error::Unsupported(if n == 0 {
+            format!(
+                "{what} matched no row: it was changed or deleted by someone else since it \
+                 was loaded — reload the result to see the current values"
+            )
+        } else {
+            format!(
+                "{what} matched {n} rows instead of 1 (is the primary key in the metadata current?)"
+            )
+        })
     };
     let what = match change.kind {
         ChangeKind::Delete { .. } => {
@@ -607,6 +614,29 @@ mod tests {
     }
 
     #[test]
+    fn optimistic_update_checks_loaded_values() {
+        let rows = rows();
+        let mut p = PendingEdits::default();
+        p.set_cell(0, 1, Some("Ann".into()), &rows[0][1]);
+        p.set_cell(0, 2, Some("n".into()), &rows[0][2]);
+        let target = EditTarget {
+            optimistic: true,
+            ..target(Dialect::Postgres)
+        };
+        let sql: Vec<String> = target
+            .changes(&p, |r| &rows[r])
+            .into_iter()
+            .map(|c| c.sql)
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                r#"UPDATE "users" SET "name" = 'Ann', "note" = 'n' WHERE "id" = 1 AND "name" = 'ann' AND "note" IS NULL RETURNING "id", "name", "note""#
+            ]
+        );
+    }
+
+    #[test]
     fn mysql_refetches_saved_rows() {
         let rows = rows();
         let mut p = PendingEdits::default();
@@ -718,7 +748,7 @@ mod db_tests {
         gone.set_cell(0, 1, Some("zz".into()), &ghost[1]);
         let change = &target.changes(&gone, |_| &ghost)[0];
         let err = apply_change(conn, change).await.unwrap_err();
-        assert!(err.to_string().contains("instead of 1"), "{err}");
+        assert!(err.to_string().contains("matched no row"), "{err}");
 
         // Savepoint flow used inside an open transaction.
         run(conn, "BEGIN").await;

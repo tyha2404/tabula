@@ -1,13 +1,18 @@
 //! Database object model, disk-cache serialization, and dialect-aware DDL generation.
 
+mod ddl;
 mod diff;
 mod types;
 
+pub use ddl::{
+    generate_add_constraint_ddl, generate_dml_templates, generate_drop_constraint_ddl,
+    generate_drop_table_ddl, generate_table_ddl, generate_view_ddl, primary_key_columns, qual_name,
+    quote_ident,
+};
 pub use diff::diff_table;
 pub use types::map_type;
 
 use serde::{Deserialize, Serialize};
-use tabula_sql::Dialect;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaObjects {
@@ -113,169 +118,10 @@ pub struct DmlTemplates {
     pub delete: String,
 }
 
-fn quote_ident(dialect: Dialect, ident: &str) -> String {
-    match dialect {
-        Dialect::MySql => format!("`{}`", ident.replace('`', "``")),
-        Dialect::Generic | Dialect::Postgres | Dialect::Sqlite => {
-            format!("\"{}\"", ident.replace('"', "\"\""))
-        }
-    }
-}
-
-fn qual_name(dialect: Dialect, schema: Option<&str>, name: &str) -> String {
-    match schema.filter(|s| !s.is_empty()) {
-        Some(s) => format!("{}.{}", quote_ident(dialect, s), quote_ident(dialect, name)),
-        None => quote_ident(dialect, name),
-    }
-}
-
-/// Generate a `CREATE TABLE` statement (and `CREATE INDEX` statements) for `table`.
-pub fn generate_table_ddl(dialect: Dialect, schema: Option<&str>, table: &Table) -> String {
-    let target = qual_name(dialect, schema, &table.name);
-    let mut lines = Vec::new();
-
-    for col in &table.columns {
-        let mut def = format!("    {} {}", quote_ident(dialect, &col.name), col.type_name);
-        if !col.nullable {
-            def.push_str(" NOT NULL");
-        }
-        if let Some(d) = &col.default {
-            def.push_str(&format!(" DEFAULT {d}"));
-        }
-        if col.auto_increment && dialect == Dialect::MySql {
-            def.push_str(" AUTO_INCREMENT");
-        }
-        lines.push(def);
-    }
-
-    let pk_cols: Vec<String> = table
-        .columns
-        .iter()
-        .filter(|c| c.primary_key)
-        .map(|c| quote_ident(dialect, &c.name))
-        .collect();
-    if !pk_cols.is_empty()
-        && !table
-            .constraints
-            .iter()
-            .any(|c| matches!(c.kind, ConstraintKind::PrimaryKey { .. }))
-    {
-        lines.push(format!("    PRIMARY KEY ({})", pk_cols.join(", ")));
-    }
-
-    for c in &table.constraints {
-        let cname = quote_ident(dialect, &c.name);
-        let clause = match &c.kind {
-            ConstraintKind::PrimaryKey { columns } => {
-                let cols: Vec<String> = columns.iter().map(|n| quote_ident(dialect, n)).collect();
-                format!("    CONSTRAINT {cname} PRIMARY KEY ({})", cols.join(", "))
-            }
-            ConstraintKind::Unique { columns } => {
-                let cols: Vec<String> = columns.iter().map(|n| quote_ident(dialect, n)).collect();
-                format!("    CONSTRAINT {cname} UNIQUE ({})", cols.join(", "))
-            }
-            ConstraintKind::ForeignKey {
-                columns,
-                ref_schema,
-                ref_table,
-                ref_columns,
-            } => {
-                let cols: Vec<String> = columns.iter().map(|n| quote_ident(dialect, n)).collect();
-                let rcols: Vec<String> = ref_columns
-                    .iter()
-                    .map(|n| quote_ident(dialect, n))
-                    .collect();
-                let rtarget = qual_name(dialect, ref_schema.as_deref(), ref_table);
-                format!(
-                    "    CONSTRAINT {cname} FOREIGN KEY ({}) REFERENCES {rtarget} ({})",
-                    cols.join(", "),
-                    rcols.join(", ")
-                )
-            }
-            ConstraintKind::Check { expression } => {
-                format!("    CONSTRAINT {cname} CHECK ({expression})")
-            }
-        };
-        lines.push(clause);
-    }
-
-    let mut out = format!("CREATE TABLE {target} (\n{}\n);", lines.join(",\n"));
-
-    for idx in &table.indexes {
-        let uniq = if idx.unique { "UNIQUE " } else { "" };
-        let cols: Vec<String> = idx
-            .columns
-            .iter()
-            .map(|c| quote_ident(dialect, c))
-            .collect();
-        out.push_str(&format!(
-            "\nCREATE {uniq}INDEX {} ON {target} ({});",
-            quote_ident(dialect, &idx.name),
-            cols.join(", ")
-        ));
-    }
-
-    out
-}
-
-/// Generate a `CREATE VIEW` or `CREATE MATERIALIZED VIEW` statement.
-pub fn generate_view_ddl(dialect: Dialect, schema: Option<&str>, view: &View) -> String {
-    let target = qual_name(dialect, schema, &view.name);
-    let mat = if view.materialized {
-        "MATERIALIZED "
-    } else {
-        ""
-    };
-    format!("CREATE {mat}VIEW {target} AS\n{};", view.definition.trim())
-}
-
-/// Generate template `SELECT`, `INSERT`, `UPDATE`, `DELETE` statements for `table`.
-pub fn generate_dml_templates(
-    dialect: Dialect,
-    schema: Option<&str>,
-    table: &Table,
-) -> DmlTemplates {
-    let target = qual_name(dialect, schema, &table.name);
-    let cols: Vec<String> = table
-        .columns
-        .iter()
-        .map(|c| quote_ident(dialect, &c.name))
-        .collect();
-    let col_list = cols.join(", ");
-    let placeholders = vec!["?"; cols.len()].join(", ");
-
-    let set_list: Vec<String> = table
-        .columns
-        .iter()
-        .filter(|c| !c.primary_key)
-        .map(|c| format!("{} = ?", quote_ident(dialect, &c.name)))
-        .collect();
-    let pk_where: Vec<String> = table
-        .columns
-        .iter()
-        .filter(|c| c.primary_key)
-        .map(|c| format!("{} = ?", quote_ident(dialect, &c.name)))
-        .collect();
-    let where_clause = if pk_where.is_empty() {
-        "1 = 1".to_string()
-    } else {
-        pk_where.join(" AND ")
-    };
-
-    DmlTemplates {
-        select: format!("SELECT {col_list} FROM {target};"),
-        insert: format!("INSERT INTO {target} ({col_list}) VALUES ({placeholders});"),
-        update: format!(
-            "UPDATE {target} SET {} WHERE {where_clause};",
-            set_list.join(", ")
-        ),
-        delete: format!("DELETE FROM {target} WHERE {where_clause};"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tabula_sql::Dialect;
 
     #[test]
     fn generates_table_ddl_and_dml_for_dialects() {

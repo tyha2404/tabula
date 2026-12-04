@@ -288,3 +288,154 @@ async fn lists_columns() {
         Some("public")
     );
 }
+
+#[tokio::test]
+async fn execute_with_params() {
+    let Some(conn) = connect().await else { return };
+    check_params(&*conn, "tdrv_pg").await;
+}
+
+#[tokio::test]
+async fn params_take_the_type_the_server_infers() {
+    let Some(conn) = connect().await else { return };
+    let got = rows(
+        &run_params(
+            &*conn,
+            "SELECT $1::date + 1, $2::interval, $3::jsonb -> 'a', $4::uuid, $5::numeric * 2,
+                    $6::int4[], $7::bytea, $8::timestamptz < now()",
+            &[
+                Value::Text("2024-02-28".into()),
+                Value::Text("1 day 02:00".into()),
+                Value::Json("{\"a\": [1, 2]}".into()),
+                Value::Text("00000000-0000-0000-0000-000000000001".into()),
+                Value::Decimal("12345678901234567890.25".into()),
+                Value::Text("{1,2,3}".into()),
+                Value::Bytes(vec![0xde, 0xad, 0x5c]),
+                Value::Text("2001-02-03 04:05:06+00".into()),
+            ],
+        )
+        .await
+        .unwrap(),
+    );
+    let row = &got[0];
+    assert_eq!(row[0], Value::Text("2024-02-29".into()));
+    assert_eq!(row[1], Value::Text("1 day 02:00:00".into()));
+    assert_eq!(row[2], Value::Json("[1, 2]".into()));
+    assert_eq!(
+        row[3],
+        Value::Text("00000000-0000-0000-0000-000000000001".into())
+    );
+    assert_eq!(row[4], Value::Decimal("24691357802469135780.50".into()));
+    assert_eq!(row[5], Value::Unsupported("_int4".into()));
+    assert_eq!(row[6], Value::Bytes(vec![0xde, 0xad, 0x5c]));
+    assert_eq!(row[7], Value::Bool(true));
+
+    // Out of range for int2 / not a number: server errors, never truncation.
+    assert!(
+        run_params(&*conn, "SELECT $1::int2", &[Value::Int(100_000)])
+            .await
+            .is_err()
+    );
+    assert!(
+        run_params(&*conn, "SELECT $1::int4", &[Value::Text("1; DROP".into())])
+            .await
+            .is_err()
+    );
+    assert_eq!(scalar(&*conn, "SELECT 1").await, Value::Int(1));
+}
+
+#[tokio::test]
+async fn lists_composite_foreign_keys() {
+    let Some(conn) = connect().await else { return };
+    check_foreign_keys(&*conn, "tdrv_pg").await;
+}
+
+#[tokio::test]
+async fn explain_plans_and_analyze_never_writes() {
+    use tabula_drivers::explain::{ExplainOptions, explain_sql, run_explain};
+    let Some(conn) = connect().await else { return };
+    let (e1, e2) = ("tdrv_pg_explain1", "tdrv_pg_explain2");
+    run(&*conn, &format!("DROP TABLE IF EXISTS {e1}, {e2}"), 10)
+        .await
+        .unwrap();
+    for sql in [
+        format!("CREATE TABLE {e1} (id int PRIMARY KEY, g int)"),
+        format!("CREATE TABLE {e2} (id int PRIMARY KEY, e1 int)"),
+        format!("INSERT INTO {e1} SELECT i, i % 10 FROM generate_series(1, 1000) i"),
+        format!("INSERT INTO {e2} SELECT i, i FROM generate_series(1, 1000) i"),
+    ] {
+        run(&*conn, &sql, 10).await.unwrap();
+    }
+    let query = format!(
+        "SELECT g, count(*) FROM {e1} a JOIN {e2} b ON b.e1 = a.id \
+         WHERE a.id IN (SELECT e1 FROM {e2} WHERE id < 50) GROUP BY g ORDER BY 2"
+    );
+    for analyze in [false, true] {
+        let plan = run_explain(
+            &*conn,
+            &query,
+            ExplainOptions {
+                analyze,
+                in_transaction: false,
+            },
+        )
+        .await
+        .unwrap();
+        let rels = plan.relations();
+        assert!(rels.contains(&e1) && rels.contains(&e2), "{plan:#?}");
+        assert_eq!(plan.time_ms.is_some(), analyze);
+    }
+
+    let count = format!("SELECT count(*) FROM {e2}");
+    let delete = format!("DELETE FROM {e2} WHERE id < 10");
+    assert!(explain_sql(&delete, conn.kind(), true).is_err());
+    let plan = run_explain(
+        &*conn,
+        &delete,
+        ExplainOptions {
+            analyze: true,
+            in_transaction: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.op, "ModifyTable");
+    assert_eq!(scalar(&*conn, &count).await, Value::Int(1000));
+
+    // Inside the caller's transaction: only the explained statement is undone.
+    run(&*conn, "BEGIN", 10).await.unwrap();
+    run(&*conn, &format!("INSERT INTO {e2} VALUES (5000, 1)"), 10)
+        .await
+        .unwrap();
+    run_explain(
+        &*conn,
+        &delete,
+        ExplainOptions {
+            analyze: true,
+            in_transaction: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(scalar(&*conn, &count).await, Value::Int(1001));
+    // A failing statement inside the transaction leaves it usable.
+    assert!(
+        run_explain(
+            &*conn,
+            "DELETE FROM no_such_table_tdrv",
+            ExplainOptions {
+                analyze: true,
+                in_transaction: true,
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(scalar(&*conn, &count).await, Value::Int(1001));
+    run(&*conn, "ROLLBACK", 10).await.unwrap();
+    assert_eq!(scalar(&*conn, &count).await, Value::Int(1000));
+
+    run(&*conn, &format!("DROP TABLE {e1}, {e2}"), 10)
+        .await
+        .unwrap();
+}

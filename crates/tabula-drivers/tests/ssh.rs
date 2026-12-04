@@ -308,6 +308,18 @@ async fn database_through_tunnel(url_var: &str) {
     drop(tunnel);
     assert_eq!(scalar(&*conn, "SELECT 40 + 2").await, Value::Int(42));
     assert!(!conn.list_schemas().await.unwrap().is_empty());
+
+    // Every Connection method reaches the real connection, including the
+    // ones with trait defaults (a missing forward would silently fall back
+    // to "unsupported" / empty results).
+    let prefix = if url_var.contains("PG") {
+        "tdrv_ssh_pg"
+    } else {
+        "tdrv_ssh_my"
+    };
+    check_params(&*conn, prefix).await;
+    check_foreign_keys(&*conn, prefix).await;
+    assert!(conn.current_database().await.unwrap().is_some());
 }
 
 #[tokio::test]

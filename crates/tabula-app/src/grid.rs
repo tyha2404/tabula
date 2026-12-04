@@ -326,6 +326,11 @@ impl ResultData {
         self.refresh();
     }
 
+    /// The current sort: `Some((column, descending))`.
+    pub fn sort(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
     /// `Some((column, descending))` or `None` for data order.
     pub fn set_sort(&mut self, sort: Option<(usize, bool)>) {
         self.sort = sort;

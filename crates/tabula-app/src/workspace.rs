@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{Select, SelectState};
@@ -22,6 +23,7 @@ use gpui_kit::*;
 use tabula_config::{SavedConsole, SavedConsoles};
 use tabula_core::{Connection, ConnectionConfig};
 
+use crate::ai::{AiMode, AiPanel};
 use crate::connection_manager::{Choice, ConnectionManager, ManagerEvent};
 use crate::connections::{self, Connections, Source, environment_color};
 use crate::console::{ConsoleEvent, ConsoleTab};
@@ -29,9 +31,10 @@ use crate::databases::Databases;
 use crate::explorer::{Explorer, ExplorerEvent};
 use crate::history::{HistoryEvent, HistoryPanel, QueryHistory};
 use crate::settings::{self, SettingsEvent, SettingsPanel, settings};
+use crate::tools::{ToolContext, ToolEvent, ToolTab};
 use crate::{
-    CancelQuery, CloseConsole, ExplainQuery, FormatSql, NewConsole, OpenSettings, RunScript,
-    RunStatement, ShowHistory,
+    AskAi, CancelQuery, CloseConsole, ExplainQuery, FormatSql, NewConsole, OpenSettings,
+    RenameSymbol, RunScript, RunStatement, ShowHistory,
 };
 
 /// The window size is saved this long after the last resize.
@@ -75,6 +78,10 @@ pub struct Workspace {
     window_save: Option<Task<()>>,
     consoles: Vec<Entity<ConsoleTab>>,
     active: usize,
+    /// Open tool tabs (shown after the consoles).
+    tools: Vec<ToolTab>,
+    /// The tool tab shown instead of the active console.
+    active_tool: Option<usize>,
     next_console_number: usize,
     source: SourceState,
     autosave: Option<Task<()>>,
@@ -189,6 +196,8 @@ impl Workspace {
             window_save: None,
             consoles: Vec::new(),
             active: 0,
+            tools: Vec::new(),
+            active_tool: None,
             next_console_number: 1,
             source: SourceState::Disconnected,
             autosave: None,
@@ -281,6 +290,7 @@ impl Workspace {
     }
 
     fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.active_tool = None;
         self.active = ix.min(self.consoles.len() - 1);
         self.schedule_autosave(cx);
         cx.notify();
@@ -336,6 +346,131 @@ impl Workspace {
             self.active -= 1;
         }
         self.activate(self.active, cx);
+    }
+
+    // ----- tools ----------------------------------------------------------
+
+    /// What a tool needs to reach the connected server.
+    pub fn tool_context(&self) -> Option<ToolContext> {
+        match &self.source {
+            SourceState::Connected { source, .. } => Some(ToolContext {
+                source: source.clone(),
+                databases: self.databases.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Show the tool tab `key`, creating it with `create` if it is not open.
+    pub fn open_tool<V: Render + EventEmitter<ToolEvent>>(
+        &mut self,
+        key: impl Into<String>,
+        title: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        create: impl FnOnce(&mut Window, &mut Context<Self>) -> Entity<V>,
+    ) {
+        let key = key.into();
+        if let Some(ix) = self.tools.iter().position(|t| t.key == key) {
+            self.active_tool = Some(ix);
+            cx.notify();
+            return;
+        }
+        let view = create(window, cx);
+        let tool_key = key.clone();
+        let subscription = cx.subscribe_in(
+            &view,
+            window,
+            move |this, _, event: &ToolEvent, window, cx| match event {
+                ToolEvent::OpenInConsole { title, sql, run } => {
+                    this.sql_to_console(title.clone(), sql.clone(), *run, window, cx);
+                }
+                ToolEvent::TitleChanged(title) => {
+                    if let Some(tab) = this.tools.iter_mut().find(|t| t.key == tool_key) {
+                        tab.title = title.clone();
+                        cx.notify();
+                    }
+                }
+            },
+        );
+        self.tools.push(ToolTab {
+            key,
+            title: title.into(),
+            view: view.into(),
+            _subscription: subscription,
+        });
+        self.active_tool = Some(self.tools.len() - 1);
+        cx.notify();
+    }
+
+    fn close_tool(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tools.len() {
+            return;
+        }
+        self.tools.remove(ix);
+        self.active_tool = match self.active_tool {
+            Some(a) if a == ix => None,
+            Some(a) if a > ix => Some(a - 1),
+            other => other,
+        };
+        cx.notify();
+    }
+
+    /// The tool context, or a notification asking to connect first.
+    fn require_tool_context(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ToolContext> {
+        let ctx = self.tool_context();
+        if ctx.is_none() {
+            window.push_notification(Notification::warning("Connect to a database first."), cx);
+        }
+        ctx
+    }
+
+    /// AI assistant, seeded with the console's current statement.
+    pub fn open_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ctx) = self.require_tool_context(window, cx) else {
+            return;
+        };
+        let text = self
+            .active_console()
+            .read(cx)
+            .current_statement(cx)
+            .unwrap_or_default();
+        let mode = if text.is_empty() {
+            AiMode::Generate
+        } else {
+            AiMode::Explain
+        };
+        self.open_tool("ai", "AI Assistant", window, cx, move |window, cx| {
+            cx.new(|cx| AiPanel::new(ctx, mode, text, window, cx))
+        });
+    }
+
+    /// SQL from a tool: into a new console named `title`, or the active one.
+    fn sql_to_console(
+        &mut self,
+        title: Option<String>,
+        sql: String,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match title {
+            Some(title) => self.add_console(Some(title), "", None, window, cx),
+            None => self.active_tool = None,
+        }
+        let console = self.active_console().clone();
+        console.update(cx, |c, cx| {
+            c.insert_statement(&sql, window, cx);
+            if run {
+                c.run_statement(window, cx);
+            }
+            c.focus_editor(window, cx);
+        });
+        cx.notify();
     }
 
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
@@ -712,6 +847,25 @@ impl Workspace {
                         this.open_manager(id, None, window, cx);
                     })),
             )
+            .child({
+                let ws = cx.entity().downgrade();
+                Button::new("tools-menu")
+                    .small()
+                    .ghost()
+                    .icon(IconName::LayoutDashboard)
+                    .label("Tools")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (label, open) in TOOL_ENTRIES {
+                            let ws = ws.clone();
+                            menu = menu.item(PopupMenuItem::new(*label).on_click(
+                                move |_, window, cx| {
+                                    ws.update(cx, |ws, cx| open(ws, window, cx)).ok();
+                                },
+                            ));
+                        }
+                        menu
+                    })
+            })
             .child(div().flex_1())
             .child(
                 Button::new("settings")
@@ -727,7 +881,7 @@ impl Workspace {
         let theme = cx.theme();
         let tabs = self.consoles.iter().enumerate().map(|(ix, console)| {
             let c = console.read(cx);
-            let active = ix == self.active;
+            let active = ix == self.active && self.active_tool.is_none();
             let marker = if c.is_running() {
                 Some(("⟳", theme.muted_foreground))
             } else if c.in_transaction() {
@@ -763,6 +917,38 @@ impl Workspace {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.activate(ix, cx)))
         });
+        let console_active = self.active_tool.is_none();
+        let tabs = tabs.map(move |tab| tab.when(!console_active, |t| t.font_normal()));
+        let tool_tabs = self.tools.iter().enumerate().map(|(ix, tool)| {
+            let active = self.active_tool == Some(ix);
+            h_flex()
+                .id(("tool-tab", ix))
+                .gap_1()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .text_sm()
+                .cursor_pointer()
+                .border_r_1()
+                .border_color(theme.border)
+                .when(active, |this| this.bg(theme.background).font_semibold())
+                .when(!active, |this| this.text_color(theme.muted_foreground))
+                .child(tool.title.clone())
+                .child(
+                    Button::new(("close-tool", ix))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tool(ix, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tool = Some(ix);
+                    cx.notify();
+                }))
+        });
 
         h_flex()
             .id("console-tabs")
@@ -771,6 +957,7 @@ impl Workspace {
             .border_color(theme.border)
             .overflow_x_scroll()
             .children(tabs)
+            .children(tool_tabs)
             .child(
                 Button::new("new-console")
                     .xsmall()
@@ -838,6 +1025,11 @@ impl Workspace {
     }
 }
 
+type OpenTool = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+/// Entries of the toolbar's Tools menu.
+const TOOL_ENTRIES: &[(&str, OpenTool)] = &[("AI Assistant", Workspace::open_ai)];
+
 fn connection_choices(connections: &Connections) -> Vec<Choice<String>> {
     connections
         .list()
@@ -854,7 +1046,10 @@ fn connection_choices(connections: &Connections) -> Vec<Choice<String>> {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let console = self.active_console().clone();
+        let content: AnyView = match self.active_tool.and_then(|ix| self.tools.get(ix)) {
+            Some(tool) => tool.view.clone(),
+            None => self.active_console().clone().into(),
+        };
         v_flex()
             .id("workspace")
             .key_context("Workspace")
@@ -881,13 +1076,27 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &CloseConsole, window, cx| {
-                this.close_console(this.active, window, cx);
-            }))
+            .on_action(cx.listener(
+                |this, _: &CloseConsole, window, cx| match this.active_tool {
+                    Some(ix) => this.close_tool(ix, cx),
+                    None => this.close_console(this.active, window, cx),
+                },
+            ))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| {
                 this.active_console()
                     .clone()
                     .update(cx, |c, cx| c.format_sql(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| {
+                this.active_console()
+                    .clone()
+                    .update(cx, |c, cx| c.rename_symbol(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &AskAi, window, cx| this.open_ai(window, cx)))
+            .on_action(cx.listener(|this, _: &ExplainAnalyze, window, cx| {
+                this.active_console()
+                    .clone()
+                    .update(cx, |c, cx| c.explain_analyze(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
                 this.active_console()
@@ -912,7 +1121,7 @@ impl Render for Workspace {
                                 v_flex()
                                     .size_full()
                                     .child(self.render_tabs(cx))
-                                    .child(div().flex_1().min_h_0().child(console)),
+                                    .child(div().flex_1().min_h_0().child(content)),
                             ),
                         ),
                 ),

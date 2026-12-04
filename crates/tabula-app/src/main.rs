@@ -1,5 +1,6 @@
 //! Tabula — a fast, native database IDE.
 
+mod ai;
 mod assets;
 mod column_filter;
 mod completion;
@@ -11,10 +12,12 @@ mod edit;
 mod explorer;
 mod grid;
 mod history;
+mod inspections;
 mod metadata;
 mod results;
 mod runtime;
 mod settings;
+mod tools;
 mod workspace;
 
 use gpui_kit::*;
@@ -40,6 +43,9 @@ gpui_kit::actions!(
         OpenSettings,
         FormatSql,
         ExplainQuery,
+        ExplainAnalyze,
+        RenameSymbol,
+        AskAi,
         Quit
     ]
 );
@@ -131,10 +137,21 @@ fn main() {
                 KeyBinding::new(primary!(","), OpenSettings, Some("Workspace")),
                 KeyBinding::new(primary!("alt-l"), FormatSql, Some("Workspace")),
                 KeyBinding::new(primary!("e"), ExplainQuery, Some("Workspace")),
+                KeyBinding::new(primary!("shift-e"), ExplainAnalyze, Some("Workspace")),
+                KeyBinding::new("shift-f6", RenameSymbol, Some("Workspace")),
+                KeyBinding::new(primary!("i"), AskAi, Some("Workspace")),
                 KeyBinding::new(primary!("c"), CopySelection, Some("ResultGrid")),
                 KeyBinding::new("f2", EditCell, Some("ResultGrid")),
                 KeyBinding::new(primary!("s"), SubmitEdits, Some("ResultGrid")),
                 KeyBinding::new("escape", CancelCellEdit, Some("ResultGrid > Input")),
+                // Quick fixes and refactorings (DataGrip's Alt+Enter).
+                KeyBinding::new(
+                    "alt-enter",
+                    gpui_kit::component::input::ToggleCodeActions,
+                    Some("Input && mode == editor"),
+                ),
+                // The editor binds Ctrl+. to code actions; keep it as Cancel.
+                KeyBinding::new(primary!("."), CancelQuery, Some("Input && mode == editor")),
                 KeyBinding::new(
                     "ctrl-space",
                     gpui_kit::component::input::ShowCompletions,

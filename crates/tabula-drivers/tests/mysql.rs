@@ -207,3 +207,184 @@ async fn lists_columns() {
     let Some(conn) = connect().await else { return };
     check_columns(&*conn, "tabula_my").await;
 }
+
+#[tokio::test]
+async fn execute_with_params() {
+    let Some(conn) = connect().await else { return };
+    check_params(&*conn, "tdrv_my").await;
+}
+
+/// Prepared statements return binary-protocol values: they must decode to
+/// exactly what the text protocol gives for the same row.
+#[tokio::test]
+async fn binary_protocol_decodes_like_text_protocol() {
+    let Some(conn) = connect().await else { return };
+    let t = "tdrv_my_binary";
+    run(&*conn, &format!("DROP TABLE IF EXISTS {t}"), 10)
+        .await
+        .unwrap();
+    run(
+        &*conn,
+        &format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, dt DATETIME(3), d DATE, tm TIME, ts TIMESTAMP,
+             f FLOAT, dbl DOUBLE, big BIGINT UNSIGNED, dec_ DECIMAL(30,4), j JSON, b VARBINARY(8),
+             s VARCHAR(20), y YEAR, neg_t TIME(2), mid DATETIME)"
+        ),
+        10,
+    )
+    .await
+    .unwrap();
+    run(
+        &*conn,
+        &format!(
+            "INSERT INTO {t} VALUES (1, '2024-02-29 12:34:56.789', '2024-02-29', '01:02:03',
+             '2024-01-02 03:04:05', 1.1, 2.5, 18446744073709551615, 12345678901234567890.1234,
+             '{{\"a\": 1}}', X'00FF', 'héllo', 2024, '-838:59:58.5', '2024-03-01 00:00:00'),
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+        ),
+        10,
+    )
+    .await
+    .unwrap();
+    for id in [1, 2] {
+        let text = rows(
+            &run(&*conn, &format!("SELECT * FROM {t} WHERE id = {id}"), 10)
+                .await
+                .unwrap(),
+        );
+        let binary = rows(
+            &run_params(
+                &*conn,
+                &format!("SELECT * FROM {t} WHERE id = ?"),
+                &[Value::Int(id)],
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(binary, text, "row {id}");
+    }
+    let text = rows(
+        &run(&*conn, &format!("SELECT * FROM {t} WHERE id = 1"), 10)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(text[0][1], Value::Text("2024-02-29 12:34:56.789".into()));
+    assert_eq!(text[0][5], Value::Float(1.1));
+    assert_eq!(text[0][14], Value::Text("2024-03-01 00:00:00".into()));
+    run(&*conn, &format!("DROP TABLE {t}"), 10).await.unwrap();
+}
+
+/// Prepared statements (parameters, metadata queries) are closed after use
+/// instead of piling up on the server until the session ends.
+#[tokio::test]
+async fn prepared_statements_are_closed() {
+    let Some(conn) = connect().await else { return };
+    async fn counter(conn: &dyn Connection, name: &str) -> i64 {
+        let r = rows(
+            &run(conn, &format!("SHOW SESSION STATUS LIKE '{name}'"), 10)
+                .await
+                .unwrap(),
+        );
+        r[0][1].display().parse().unwrap()
+    }
+    // The server also counts automatic re-prepares in Com_stmt_prepare.
+    async fn open_statements(conn: &dyn Connection) -> i64 {
+        counter(conn, "Com_stmt_prepare").await
+            - counter(conn, "Com_stmt_reprepare").await
+            - counter(conn, "Com_stmt_close").await
+    }
+    let schema = conn.current_schema().await.unwrap().unwrap();
+    let start = open_statements(&*conn).await;
+    run_params(&*conn, "SELECT ?", &[Value::Int(1)])
+        .await
+        .unwrap();
+    assert_eq!(open_statements(&*conn).await, start, "execute_with_params");
+    assert!(
+        run_params(&*conn, "SELECT ?, ?", &[Value::Int(1)])
+            .await
+            .is_err()
+    );
+    assert_eq!(open_statements(&*conn).await, start, "parameter mismatch");
+    // (A failed prepare is counted too but creates nothing: no counter check.)
+    assert!(
+        run_params(&*conn, "SELEC ?", &[Value::Int(1)])
+            .await
+            .is_err()
+    );
+    assert_eq!(scalar(&*conn, "SELECT 1").await, Value::Int(1));
+    let start = open_statements(&*conn).await;
+    conn.list_tables(&schema).await.unwrap();
+    assert_eq!(open_statements(&*conn).await, start, "list_tables");
+    conn.list_columns(&schema).await.unwrap();
+    assert_eq!(open_statements(&*conn).await, start, "list_columns");
+    conn.list_foreign_keys(&schema).await.unwrap();
+    assert_eq!(open_statements(&*conn).await, start, "list_foreign_keys");
+}
+
+#[tokio::test]
+async fn explain_walks_the_whole_plan() {
+    use tabula_drivers::explain::{ExplainOptions, run_explain};
+    let Some(conn) = connect().await else { return };
+    let (e1, e2) = ("tdrv_my_explain1", "tdrv_my_explain2");
+    for sql in [
+        format!("DROP TABLE IF EXISTS {e1}"),
+        format!("DROP TABLE IF EXISTS {e2}"),
+        format!("CREATE TABLE {e1} (id int PRIMARY KEY, g int)"),
+        format!("CREATE TABLE {e2} (id int PRIMARY KEY, e1 int)"),
+        format!("INSERT INTO {e1} VALUES (1, 1), (2, 2), (3, 3)"),
+        format!("INSERT INTO {e2} VALUES (1, 1), (2, 2), (3, 3)"),
+    ] {
+        run(&*conn, &sql, 10).await.unwrap();
+    }
+    for (query, tables) in [
+        (format!("SELECT * FROM {e1} ORDER BY g"), vec![e1]),
+        (
+            format!("SELECT g, count(*) FROM {e1} GROUP BY g ORDER BY 2"),
+            vec![e1],
+        ),
+        (
+            format!("SELECT id FROM {e1} UNION SELECT id FROM {e2}"),
+            vec![e1, e2],
+        ),
+        (
+            format!("SELECT * FROM {e1} WHERE g > (SELECT max(e1) FROM {e2})"),
+            vec![e1, e2],
+        ),
+        (
+            format!("SELECT * FROM {e1} a JOIN {e2} b ON b.e1 = a.id"),
+            vec!["a", "b"],
+        ),
+    ] {
+        let plan = run_explain(&*conn, &query, ExplainOptions::default())
+            .await
+            .unwrap();
+        let rels = plan.relations();
+        for t in tables {
+            assert!(rels.contains(&t), "{query}: {plan:#?}");
+        }
+    }
+    // Never executes, even with analyze requested.
+    run_explain(
+        &*conn,
+        &format!("DELETE FROM {e2}"),
+        ExplainOptions {
+            analyze: true,
+            in_transaction: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scalar(&*conn, &format!("SELECT count(*) FROM {e2}")).await,
+        Value::Int(3)
+    );
+    for t in [e1, e2] {
+        run(&*conn, &format!("DROP TABLE {t}"), 10).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lists_composite_foreign_keys() {
+    let Some(conn) = connect().await else { return };
+    check_foreign_keys(&*conn, "tdrv_my").await;
+}

@@ -2,6 +2,7 @@
 //! one result grid per statement that returned rows — with filter, sort,
 //! copy, export and a value viewer.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -22,7 +23,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tabula_core::{Column, Error, QueryEvent, Row, Value};
+use tabula_core::{Column, DriverKind, Error, QueryEvent, Row, Value};
+use tabula_drivers::explain::PlanNode;
 use tabula_export::{Format, Options};
 use tabula_sql::Dialect;
 
@@ -51,8 +53,8 @@ enum Target {
 pub struct ResultDelegate {
     pub(crate) data: ResultData,
     widths: Vec<Pixels>,
-    panel: WeakEntity<ResultsPanel>,
-    set_ix: usize,
+    pub(crate) panel: WeakEntity<ResultsPanel>,
+    pub(crate) set_ix: usize,
     /// Changes staged on this result, shown until submitted or reverted.
     pending: PendingEdits,
     /// Cell being edited (row, column).
@@ -113,11 +115,16 @@ impl TableDelegate for ResultDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> TableColumn {
         let col = &self.data.columns[col_ix];
-        TableColumn::new(format!("c{col_ix}"), col.name.clone())
+        let column = TableColumn::new(format!("c{col_ix}"), col.name.clone())
             .width(self.widths.get(col_ix).copied().unwrap_or(px(120.)))
-            .sortable()
             // Cells pad themselves, so their highlight fills the whole cell.
-            .p_0()
+            .p_0();
+        // A server-mode page is a new table: show the sort it was fetched with.
+        match self.data.sort() {
+            Some((c, false)) if c == col_ix => column.ascending(),
+            Some((c, true)) if c == col_ix => column.descending(),
+            _ => column.sortable(),
+        }
     }
 
     fn perform_sort(
@@ -131,6 +138,13 @@ impl TableDelegate for ResultDelegate {
             ColumnSort::Ascending => Some((col_ix, false)),
             ColumnSort::Descending => Some((col_ix, true)),
             ColumnSort::Default => None,
+        });
+        // Server-side paging re-queries with the new ORDER BY.
+        let (panel, set_ix) = (self.panel.clone(), self.set_ix);
+        cx.defer(move |cx| {
+            panel
+                .update(cx, |p, cx| p.grid_view_changed(set_ix, cx))
+                .ok();
         });
         cx.notify();
     }
@@ -409,15 +423,42 @@ struct ResultSet {
     summary: Option<SharedString>,
     /// The statement that produced the rows.
     sql: String,
-    /// Original query before server-side pagination/filter/sort wrapping.
-    base_sql: String,
-    server_mode: bool,
-    page: usize,
-    page_size: usize,
-    #[allow(dead_code)]
-    total_rows: Option<u64>,
+    /// The statement returned rows (paging on the server makes sense).
+    is_query: bool,
+    /// Rows are fetched one page at a time, filtered and sorted by the server.
+    server: Option<ServerPaging>,
+    /// The rows are an EXPLAIN plan of this driver.
+    plan_kind: Option<DriverKind>,
+    /// Parsed execution plan, for EXPLAIN results.
+    plan: Option<PlanNode>,
+    /// Show the plan tree rather than the raw rows.
+    show_plan: bool,
     edit: Editability,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Rows per page in server mode.
+const SERVER_PAGE_SIZE: usize = 500;
+
+/// Server-side paging state of a result set. It survives the re-query: the
+/// panel hands it to the set created for the page.
+#[derive(Clone, PartialEq)]
+struct ServerPaging {
+    /// The query as the user wrote it, before wrapping.
+    base_sql: String,
+    page: usize,
+    page_size: usize,
+    /// Rows matching the filters, once the count query returns.
+    total_rows: Option<u64>,
+    sort: Option<(usize, bool)>,
+    filters: BTreeMap<usize, ColumnFilter>,
+}
+
+impl ServerPaging {
+    fn pages(&self) -> Option<usize> {
+        self.total_rows
+            .map(|t| (t as usize).div_ceil(self.page_size).max(1))
+    }
 }
 
 pub enum ResultsEvent {
@@ -429,9 +470,9 @@ pub enum ResultsEvent {
     },
     /// Reload a result set from the server with rewritten SQL (pagination/filter/sort).
     ReloadServer {
-        #[allow(dead_code)]
-        set_ix: usize,
         sql: String,
+        /// Counts the rows matching the filters (server mode only).
+        count_sql: Option<String>,
     },
 }
 
@@ -462,6 +503,13 @@ pub struct ResultsPanel {
     /// A save is running (no edits meanwhile).
     saving: bool,
     preview: Entity<EditorState>,
+    /// Paging state for the next result set (a server-mode re-query).
+    next_server: Option<ServerPaging>,
+    /// The COUNT query of a server-mode re-query, and whether it is running.
+    count_sql: Option<String>,
+    counting: bool,
+    /// The next result set holds an EXPLAIN plan of this driver.
+    expect_plan: Option<DriverKind>,
     /// Where the last right button press in a grid happened.
     right_press: Option<Point<Pixels>>,
     /// The open cell context menu, where it is shown.
@@ -500,6 +548,10 @@ impl ResultsPanel {
             read_only: false,
             saving: false,
             preview,
+            next_server: None,
+            count_sql: None,
+            counting: false,
+            expect_plan: None,
             right_press: None,
             cell_menu: None,
             _metadata_subscription: metadata_subscription,
@@ -567,6 +619,7 @@ impl ResultsPanel {
 
     /// A statement starts running.
     pub fn begin(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.counting = self.count_sql.as_deref() == Some(sql);
         self.statement_count += 1;
         self.current_set = None;
         self.current_rows = 0;
@@ -580,6 +633,23 @@ impl ResultsPanel {
 
     pub fn apply(&mut self, event: QueryEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            QueryEvent::Columns(_) if self.counting => {}
+            QueryEvent::Rows(rows) if self.counting => {
+                let total = rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|v| v.display().trim().parse::<u64>().ok());
+                if let Some(state) = self.sets.iter_mut().rev().find_map(|s| s.server.as_mut()) {
+                    state.total_rows = total;
+                }
+            }
+            QueryEvent::Done { elapsed, .. } if self.counting => {
+                self.counting = false;
+                self.count_sql = None;
+                if let Some(entry) = self.log.last_mut() {
+                    entry.status = LogStatus::Rows { count: 1, elapsed };
+                }
+            }
             QueryEvent::Columns(columns) if !columns.is_empty() => {
                 if self.sets.len() < MAX_RESULT_SETS {
                     self.add_set(columns, window, cx);
@@ -618,6 +688,7 @@ impl ResultsPanel {
                         cx.notify();
                     });
                     self.sets[ix].sql = self.current_sql.clone();
+                    self.parse_plan(ix, cx);
                     self.resolve_edit(ix, cx);
                     LogStatus::Rows { count, elapsed }
                 } else if self.current_rows > 0 {
@@ -664,6 +735,24 @@ impl ResultsPanel {
                 .row_selectable(true)
         });
         filter_editor.update(cx, |e, _| e.set_table(table.downgrade()));
+        let server = self.next_server.take();
+        let plan_kind = self.expect_plan.take();
+        if let Some(state) = &server {
+            // Show the filters and sort the server applied.
+            table.update(cx, |t, _| {
+                let data = &mut t.delegate_mut().data;
+                for (col, filter) in &state.filters {
+                    data.set_column_filter(*col, Some(filter.clone()));
+                }
+                data.set_sort(state.sort);
+            });
+        }
+        let base_sql = server
+            .as_ref()
+            .map_or(self.current_sql.clone(), |s| s.base_sql.clone());
+        let is_query = plan_kind.is_none()
+            && tabula_sql::analyze(&base_sql, self.dialect).kind
+                == tabula_sql::StatementKind::Query;
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter rows…  (or column: text)"));
         let subscriptions = vec![
@@ -733,15 +822,19 @@ impl ResultsPanel {
             title: format!("Result {}", set_ix + 1).into(),
             table,
             filter,
-            source_table: tabula_sql::source_table(&self.current_sql, self.dialect),
+            source_table: tabula_sql::source_table(&base_sql, self.dialect),
             summary: None,
             sql: self.current_sql.clone(),
-            base_sql: self.current_sql.clone(),
-            server_mode: false,
-            page: 0,
-            page_size: 500,
-            total_rows: None,
-            edit: Editability::Loading,
+            is_query,
+            server,
+            plan_kind,
+            plan: None,
+            show_plan: plan_kind.is_some(),
+            edit: if plan_kind.is_some() {
+                Editability::ReadOnly("execution plan".into())
+            } else {
+                Editability::Loading
+            },
             _subscriptions: subscriptions,
         });
         self.current_set = Some(set_ix);
@@ -767,6 +860,10 @@ impl ResultsPanel {
 
     /// A statement is still marked as running when the run stops early.
     pub fn finish(&mut self, cx: &mut Context<Self>) {
+        self.expect_plan = None;
+        self.next_server = None;
+        self.count_sql = None;
+        self.counting = false;
         for entry in &mut self.log {
             if matches!(entry.status, LogStatus::Running) {
                 entry.status = LogStatus::Cancelled;
@@ -999,6 +1096,7 @@ impl ResultsPanel {
             t.refresh(cx);
             cx.notify();
         });
+        self.grid_view_changed(set_ix, cx);
         cx.notify();
     }
 
@@ -1008,6 +1106,7 @@ impl ResultsPanel {
             t.refresh(cx);
             cx.notify();
         });
+        self.grid_view_changed(set_ix, cx);
         cx.notify();
     }
 
@@ -1080,6 +1179,15 @@ impl ResultsPanel {
     /// Decide whether a finished result set can be edited.
     fn resolve_edit(&mut self, set_ix: usize, cx: &mut Context<Self>) {
         let set = &self.sets[set_ix];
+        if set.plan_kind.is_some() {
+            return;
+        }
+        // A server-mode page is the user's query wrapped in a sub-select:
+        // edit against the query itself.
+        let sql = set
+            .server
+            .as_ref()
+            .map_or(set.sql.as_str(), |s| s.base_sql.as_str());
         let columns: Vec<String> = set
             .table
             .read(cx)
@@ -1096,13 +1204,18 @@ impl ResultsPanel {
             Editability::Resolving(String::new())
         } else {
             match crate::edit::resolve_target(
-                &set.sql,
+                sql,
                 self.dialect,
                 &columns,
                 &meta.catalog(),
                 self.default_schema.as_deref(),
             ) {
-                Ok(target) => Editability::Editable(target),
+                Ok(mut target) => {
+                    target.optimistic = crate::settings::settings(cx)
+                        .query
+                        .detect_concurrent_changes;
+                    Editability::Editable(target)
+                }
                 Err(Resolve::ReadOnly(reason)) => Editability::ReadOnly(reason.into()),
                 Err(Resolve::NeedSchema(schema)) => match meta.error(&schema) {
                     Some(e) => {
@@ -1633,22 +1746,41 @@ impl ResultsPanel {
                     .text_color(cx.theme().muted_foreground)
                     .child(count),
             )
-            .child(
-                Button::new(("server-mode", set_ix))
-                    .small()
-                    .ghost()
-                    .label(if set.server_mode { "Server" } else { "Client" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_server_mode(set_ix, cx);
-                    })),
-            )
-            .when(set.server_mode, |el| {
-                let page = set.page;
+            .when(set.is_query, |el| {
+                el.child(
+                    Button::new(("server-mode", set_ix))
+                        .small()
+                        .ghost()
+                        .label("Server paging")
+                        .selected(set.server.is_some())
+                        .tooltip(if set.server.is_some() {
+                            "Pages, filters and sorts run on the server — click to load every row"
+                        } else {
+                            "Fetch one page at a time; filters and sorts run on the server"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_server_mode(set_ix, cx);
+                        })),
+                )
+            })
+            .when_some(set.server.as_ref(), |el, state| {
+                let page = state.page;
+                let pages = state.pages();
+                let last = match pages {
+                    Some(pages) => page + 1 >= pages,
+                    None => data.len() < state.page_size,
+                };
+                let label = match (pages, state.total_rows) {
+                    (Some(pages), Some(total)) => {
+                        format!("Page {} of {pages} · {total} rows", page + 1)
+                    }
+                    _ => format!("Page {}", page + 1),
+                };
                 el.child(
                     Button::new(("prev-page", set_ix))
                         .small()
                         .ghost()
-                        .label("Prev")
+                        .icon(IconName::ChevronLeft)
                         .disabled(page == 0)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_page(set_ix, page.saturating_sub(1), cx);
@@ -1658,15 +1790,31 @@ impl ResultsPanel {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("Page {}", page + 1)),
+                        .child(label),
                 )
                 .child(
                     Button::new(("next-page", set_ix))
                         .small()
                         .ghost()
-                        .label("Next")
+                        .icon(IconName::ChevronRight)
+                        .disabled(last)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_page(set_ix, page + 1, cx);
+                        })),
+                )
+            })
+            .when(set.plan.is_some(), |el| {
+                el.child(
+                    Button::new(("plan-view", set_ix))
+                        .small()
+                        .ghost()
+                        .label("Plan")
+                        .selected(set.show_plan)
+                        .tooltip("Show the plan as a tree (off: the raw rows)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let set = &mut this.sets[set_ix];
+                            set.show_plan = !set.show_plan;
+                            cx.notify();
                         })),
                 )
             })
@@ -1716,45 +1864,129 @@ impl ResultsPanel {
             )
     }
 
+    /// Switch a result between loading every row (client) and paging,
+    /// filtering and sorting on the server.
     fn toggle_server_mode(&mut self, set_ix: usize, cx: &mut Context<Self>) {
-        let Some(set) = self.sets.get_mut(set_ix) else {
+        let Some(set) = self.sets.get(set_ix) else {
             return;
         };
-        set.server_mode = !set.server_mode;
-        set.page = 0;
-        if set.server_mode {
-            let sql = tabula_sql::rewrite_query(
-                self.dialect,
-                &set.base_sql,
-                &[],
-                None,
-                Some(set.page_size),
-                Some(0),
-            );
-            cx.emit(ResultsEvent::ReloadServer { set_ix, sql });
+        if self.counting || self.next_server.is_some() {
+            return; // a re-query is already on its way
         }
-        cx.notify();
+        match &set.server {
+            Some(state) => {
+                let sql = state.base_sql.clone();
+                cx.emit(ResultsEvent::ReloadServer {
+                    sql,
+                    count_sql: None,
+                });
+            }
+            None => {
+                let data = &set.table.read(cx).delegate().data;
+                let state = ServerPaging {
+                    base_sql: set.sql.clone(),
+                    page: 0,
+                    page_size: SERVER_PAGE_SIZE,
+                    total_rows: None,
+                    sort: data.sort(),
+                    filters: data.column_filters().clone(),
+                };
+                self.request_page(set_ix, state, cx);
+            }
+        }
     }
 
     fn set_page(&mut self, set_ix: usize, page: usize, cx: &mut Context<Self>) {
-        let Some(set) = self.sets.get_mut(set_ix) else {
+        let Some(mut state) = self.sets.get(set_ix).and_then(|s| s.server.clone()) else {
             return;
         };
-        if !set.server_mode {
+        state.page = page;
+        self.request_page(set_ix, state, cx);
+    }
+
+    /// The sort or the column filters of a grid changed: a server-mode
+    /// result fetches its first page again with them.
+    pub(crate) fn grid_view_changed(&mut self, set_ix: usize, cx: &mut Context<Self>) {
+        let Some(set) = self.sets.get(set_ix) else {
+            return;
+        };
+        let Some(old) = &set.server else { return };
+        let data = &set.table.read(cx).delegate().data;
+        let mut state = old.clone();
+        state.sort = data.sort();
+        state.filters = data.column_filters().clone();
+        if state.sort == old.sort && state.filters == old.filters {
             return;
         }
-        set.page = page;
-        let offset = page * set.page_size;
+        state.page = 0;
+        state.total_rows = None;
+        self.request_page(set_ix, state, cx);
+    }
+
+    /// Ask the console to run one page (and the row count) of `state`.
+    fn request_page(&mut self, set_ix: usize, state: ServerPaging, cx: &mut Context<Self>) {
+        if self.counting || self.next_server.is_some() {
+            return; // a page is already on its way
+        }
+        if self.pending_count(cx) > 0 {
+            self.info(
+                "Save or revert the staged changes before changing the page.",
+                cx,
+            );
+            return;
+        }
+        let columns = &self.sets[set_ix].table.read(cx).delegate().data.columns;
+        let filters = filter_specs(columns, &state.filters);
+        let sort = state.sort.and_then(|(col, descending)| {
+            columns.get(col).map(|c| tabula_sql::SortSpec {
+                column: c.name.clone(),
+                direction: if descending {
+                    tabula_sql::SortDirection::Desc
+                } else {
+                    tabula_sql::SortDirection::Asc
+                },
+            })
+        });
         let sql = tabula_sql::rewrite_query(
             self.dialect,
-            &set.base_sql,
-            &[],
-            None,
-            Some(set.page_size),
-            Some(offset),
+            &state.base_sql,
+            &filters,
+            sort.as_ref(),
+            Some(state.page_size),
+            Some(state.page * state.page_size),
         );
-        cx.emit(ResultsEvent::ReloadServer { set_ix, sql });
+        let count_sql = tabula_sql::build_count_query(self.dialect, &state.base_sql, &filters);
+        self.count_sql = Some(count_sql.clone());
+        self.next_server = Some(state);
+        cx.emit(ResultsEvent::ReloadServer {
+            sql,
+            count_sql: Some(count_sql),
+        });
         cx.notify();
+    }
+
+    /// Mark the next result set as an EXPLAIN plan.
+    pub fn expect_plan(&mut self, kind: DriverKind) {
+        self.expect_plan = Some(kind);
+    }
+
+    /// Turn the rows of an EXPLAIN result into a plan tree.
+    fn parse_plan(&mut self, set_ix: usize, cx: &mut Context<Self>) {
+        let Some(kind) = self.sets[set_ix].plan_kind else {
+            return;
+        };
+        let parsed = {
+            let data = &self.sets[set_ix].table.read(cx).delegate().data;
+            let rows: Vec<&Row> = (0..data.len()).map(|i| data.row(i)).collect();
+            plan_from_rows(kind, &rows)
+        };
+        match parsed {
+            Ok(plan) => self.sets[set_ix].plan = Some(plan),
+            Err(e) => {
+                self.sets[set_ix].show_plan = false;
+                self.info(format!("Could not read the plan: {e}"), cx);
+            }
+        }
     }
 
     fn render_edit_controls(&self, set_ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -1920,7 +2152,11 @@ impl ResultsPanel {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(DataTable::new(&set.table).stripe(true).bordered(false)),
+                            .map(|this| match (&set.plan, set.show_plan) {
+                                (Some(plan), true) => this.child(render_plan(plan, cx)),
+                                _ => this
+                                    .child(DataTable::new(&set.table).stripe(true).bordered(false)),
+                            }),
                     )
                     .when(self.show_value, |this| {
                         this.child(
@@ -2025,6 +2261,163 @@ fn typed_value(v: &Option<String>) -> Value {
 }
 
 /// Milliseconds for display; sub-millisecond runs show as "< 1 ms".
+/// The column filters of a grid as server-side conditions.
+fn filter_specs(
+    columns: &[Column],
+    filters: &BTreeMap<usize, ColumnFilter>,
+) -> Vec<tabula_sql::ColumnFilterSpec> {
+    use tabula_sql::FilterOp as Sql;
+    filters
+        .iter()
+        .filter_map(|(col, filter)| {
+            let column = columns.get(*col)?.name.clone();
+            let (op, value) = match filter {
+                ColumnFilter::Condition { op, value } => {
+                    let op = match op {
+                        FilterOp::Contains => Sql::Contains,
+                        FilterOp::NotContains => Sql::NotContains,
+                        FilterOp::Equals => Sql::Equals,
+                        FilterOp::NotEquals => Sql::NotEquals,
+                        FilterOp::StartsWith => Sql::StartsWith,
+                        FilterOp::EndsWith => Sql::EndsWith,
+                        FilterOp::Less => Sql::Lt,
+                        FilterOp::LessOrEqual => Sql::Lte,
+                        FilterOp::Greater => Sql::Gt,
+                        FilterOp::GreaterOrEqual => Sql::Gte,
+                        FilterOp::IsNull => Sql::IsNull,
+                        FilterOp::IsNotNull => Sql::IsNotNull,
+                    };
+                    (op, value.clone())
+                }
+                ColumnFilter::Values(keep) => {
+                    (Sql::In(keep.iter().cloned().collect()), String::new())
+                }
+            };
+            Some(tabula_sql::ColumnFilterSpec { column, op, value })
+        })
+        .collect()
+}
+
+/// Parse the rows an EXPLAIN statement returned.
+fn plan_from_rows(kind: DriverKind, rows: &[&Row]) -> Result<PlanNode, String> {
+    use tabula_drivers::explain;
+    let text = |v: &Value| match v {
+        Value::Json(s) | Value::Text(s) => s.clone(),
+        other => other.display().to_string(),
+    };
+    match kind {
+        DriverKind::Postgres | DriverKind::MySql => {
+            let json: String = rows
+                .iter()
+                .filter_map(|r| r.first())
+                .map(text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            if kind == DriverKind::Postgres {
+                explain::parse_postgres_explain_json(&json)
+            } else {
+                explain::parse_mysql_explain_json(&json)
+            }
+        }
+        DriverKind::Sqlite => {
+            // EXPLAIN QUERY PLAN: id, parent, notused, detail.
+            let int = |v: Option<&Value>| v.and_then(|v| v.display().parse::<i64>().ok());
+            let nodes: Vec<(i64, i64, String)> = rows
+                .iter()
+                .filter_map(|r| Some((int(r.first())?, int(r.get(1))?, text(r.get(3)?))))
+                .collect();
+            Ok(explain::parse_sqlite_explain_rows(&nodes))
+        }
+    }
+}
+
+/// The plan as an indented tree with a cost bar per node.
+fn render_plan(plan: &PlanNode, cx: &App) -> impl IntoElement {
+    fn flatten<'a>(node: &'a PlanNode, depth: usize, out: &mut Vec<(usize, &'a PlanNode)>) {
+        out.push((depth, node));
+        for child in &node.children {
+            flatten(child, depth + 1, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    flatten(plan, 0, &mut nodes);
+    let max = plan.max_cost();
+    let theme = cx.theme();
+    let number = |label: &str, v: Option<f64>| {
+        v.map(|v| {
+            div()
+                .w(px(96.))
+                .text_right()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("{label} {}", trim_number(v)))
+        })
+    };
+    v_flex()
+        .id("plan-tree")
+        .size_full()
+        .overflow_y_scroll()
+        .p_2()
+        .gap_0p5()
+        .children(nodes.into_iter().enumerate().map(|(i, (depth, node))| {
+            let ratio = match (node.cost, max > 0.0) {
+                (Some(c), true) => (c / max).clamp(0.0, 1.0),
+                _ => 0.0,
+            };
+            let hot = ratio >= 0.5 && depth > 0;
+            h_flex()
+                .id(("plan-node", i))
+                .gap_2()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .hover(|this| this.bg(theme.accent))
+                .child(div().w(px(depth as f32 * 18.)).flex_shrink_0())
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .when(hot, |this| this.text_color(theme.danger))
+                        .child(node.op.clone()),
+                )
+                .children(node.relation.clone().map(|r| div().text_sm().child(r)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .children(node.detail.clone()),
+                )
+                .children(number("cost", node.cost))
+                .children(number("rows", node.rows))
+                .children(number("ms", node.time_ms))
+                .child(
+                    div()
+                        .w(px(80.))
+                        .h(px(6.))
+                        .rounded_sm()
+                        .bg(theme.muted)
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_sm()
+                                .w(px((80.0 * ratio) as f32))
+                                .bg(if hot { theme.danger } else { theme.primary }),
+                        ),
+                )
+        }))
+}
+
+fn trim_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 pub fn format_ms(ms: u64) -> String {
     if ms == 0 {
         "< 1 ms".into()
