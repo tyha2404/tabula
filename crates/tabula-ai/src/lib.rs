@@ -29,6 +29,8 @@ pub const GOOGLE_DEFAULT_MODEL: &str = "gemini-2.5-flash";
 pub const GOOGLE_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 pub const OPENAI_DEFAULT_MODEL: &str = "gpt-4o";
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com";
+pub const LOCAL_DEFAULT_MODEL: &str = "qwen2.5-coder:7b";
+pub const LOCAL_DEFAULT_BASE_URL: &str = "http://localhost:11434";
 const API_VERSION: &str = "2026-10-21";
 /// Re-run a declined request on a fallback model chosen by the server.
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
@@ -41,13 +43,15 @@ pub enum AiProvider {
     Anthropic,
     Google,
     OpenAi,
+    Local,
 }
 
 impl AiProvider {
-    pub const ALL: [AiProvider; 3] = [
+    pub const ALL: [AiProvider; 4] = [
         AiProvider::Anthropic,
         AiProvider::Google,
         AiProvider::OpenAi,
+        AiProvider::Local,
     ];
 
     pub fn label(self) -> &'static str {
@@ -55,6 +59,7 @@ impl AiProvider {
             AiProvider::Anthropic => "Claude (Anthropic)",
             AiProvider::Google => "Gemini (Google AI Studio)",
             AiProvider::OpenAi => "OpenAI / Compatible",
+            AiProvider::Local => "Local LLM (Ollama / LM Studio)",
         }
     }
 
@@ -63,6 +68,7 @@ impl AiProvider {
             AiProvider::Anthropic => DEFAULT_MODEL,
             AiProvider::Google => GOOGLE_DEFAULT_MODEL,
             AiProvider::OpenAi => OPENAI_DEFAULT_MODEL,
+            AiProvider::Local => LOCAL_DEFAULT_MODEL,
         }
     }
 
@@ -71,6 +77,7 @@ impl AiProvider {
             AiProvider::Anthropic => DEFAULT_BASE_URL,
             AiProvider::Google => GOOGLE_DEFAULT_BASE_URL,
             AiProvider::OpenAi => OPENAI_DEFAULT_BASE_URL,
+            AiProvider::Local => LOCAL_DEFAULT_BASE_URL,
         }
     }
 
@@ -79,6 +86,7 @@ impl AiProvider {
             AiProvider::Anthropic => "ai:anthropic",
             AiProvider::Google => "ai:google",
             AiProvider::OpenAi => "ai:openai",
+            AiProvider::Local => "ai:local",
         }
     }
 
@@ -87,6 +95,7 @@ impl AiProvider {
             AiProvider::Anthropic => &["ANTHROPIC_API_KEY"],
             AiProvider::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             AiProvider::OpenAi => &["OPENAI_API_KEY"],
+            AiProvider::Local => &["TABULA_LOCAL_AI_KEY", "OPENAI_API_KEY"],
         }
     }
 
@@ -95,7 +104,13 @@ impl AiProvider {
             AiProvider::Anthropic => "sk-ant-…  (stored in the system keychain)",
             AiProvider::Google => "AIza…  (stored in the system keychain)",
             AiProvider::OpenAi => "sk-…  (stored in the system keychain)",
+            AiProvider::Local => "Optional (not required for Ollama / LM Studio)",
         }
+    }
+
+    /// Whether this provider requires an API key before sending a request.
+    pub fn requires_api_key(self) -> bool {
+        !matches!(self, AiProvider::Local)
     }
 }
 
@@ -186,6 +201,10 @@ pub enum Task {
         sql: String,
         to: Dialect,
     },
+    /// Review a SQL statement for Production safety, locks, and data loss risks.
+    ReviewSafety {
+        sql: String,
+    },
 }
 
 impl Task {
@@ -261,6 +280,12 @@ pub fn build_prompt(task: &Task, ctx: &AiContext) -> Prompt {
              about behaviour that differs.\n```sql\n{sql}\n```",
             dialect_name(*to)
         ),
+        Task::ReviewSafety { sql } => format!(
+            "Review this {dialect} statement for Production safety: check for missing WHERE \
+             clauses, full table locks, long-running DDL, cascading deletes, or data loss \
+             risks. List concrete risks briefly, and if unsafe, provide a safer rewrite or \
+             batched migration in the ```sql block.\n```sql\n{sql}\n```"
+        ),
     };
     Prompt { system, user }
 }
@@ -288,7 +313,7 @@ pub fn request_body(cfg: &AiConfig, prompt: &Prompt) -> Json {
             "contents": [{ "role": "user", "parts": [{ "text": prompt.user }] }],
             "generationConfig": { "maxOutputTokens": MAX_TOKENS },
         }),
-        AiProvider::OpenAi => json!({
+        AiProvider::OpenAi | AiProvider::Local => json!({
             "model": model,
             "stream": true,
             "messages": [
@@ -322,6 +347,7 @@ pub fn check_allowed(cfg: &AiConfig, ctx: &AiContext) -> Result<String, AiError>
     }
     match cfg.api_key.as_deref().map(str::trim) {
         Some(key) if !key.is_empty() => Ok(key.to_owned()),
+        _ if !cfg.provider.requires_api_key() => Ok(String::new()),
         _ => Err(AiError::MissingKey),
     }
 }
@@ -366,6 +392,14 @@ pub async fn ask(
         AiProvider::OpenAi => client
             .post(format!("{base}/v1/chat/completions"))
             .bearer_auth(key),
+        AiProvider::Local => {
+            let r = client.post(format!("{base}/v1/chat/completions"));
+            if key.is_empty() {
+                r
+            } else {
+                r.bearer_auth(key)
+            }
+        }
     };
     let response = req
         .header("content-type", "application/json")
@@ -486,7 +520,7 @@ impl StreamState {
         match provider {
             AiProvider::Anthropic => self.apply_anthropic(data),
             AiProvider::Google => self.apply_google(data),
-            AiProvider::OpenAi => self.apply_openai(data),
+            AiProvider::OpenAi | AiProvider::Local => self.apply_openai(data),
         }
     }
 
@@ -835,5 +869,27 @@ mod tests {
             "bad"
         );
         assert_eq!(error_message("plain"), "plain");
+    }
+
+    #[test]
+    fn local_provider_allows_missing_key_and_builds_openai_request() {
+        let cfg = AiConfig {
+            provider: AiProvider::Local,
+            api_key: None,
+            model: AiProvider::Local.default_model().into(),
+            base_url: AiProvider::Local.default_base_url().into(),
+            ..enabled()
+        };
+        assert_eq!(check_allowed(&cfg, &ctx()), Ok(String::new()));
+        let p = build_prompt(
+            &Task::ReviewSafety {
+                sql: "DELETE FROM users;".into(),
+            },
+            &ctx(),
+        );
+        assert!(p.user.contains("Production safety"));
+        let body = request_body(&cfg, &p);
+        assert_eq!(body["model"], LOCAL_DEFAULT_MODEL);
+        assert_eq!(body["stream"], true);
     }
 }

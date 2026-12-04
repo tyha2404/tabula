@@ -29,6 +29,7 @@ pub fn provider_from_choice(choice: AiProviderChoice) -> AiProvider {
         AiProviderChoice::Anthropic => AiProvider::Anthropic,
         AiProviderChoice::Google => AiProvider::Google,
         AiProviderChoice::Openai => AiProvider::OpenAi,
+        AiProviderChoice::Local => AiProvider::Local,
     }
 }
 
@@ -64,17 +65,19 @@ pub enum AiMode {
     Explain,
     Fix,
     Optimize,
+    ReviewSafety,
     ToPostgres,
     ToMySql,
     ToSqlite,
 }
 
 impl AiMode {
-    const ALL: [AiMode; 7] = [
+    const ALL: [AiMode; 8] = [
         AiMode::Generate,
         AiMode::Explain,
         AiMode::Fix,
         AiMode::Optimize,
+        AiMode::ReviewSafety,
         AiMode::ToPostgres,
         AiMode::ToMySql,
         AiMode::ToSqlite,
@@ -86,6 +89,7 @@ impl AiMode {
             AiMode::Explain => "Explain query",
             AiMode::Fix => "Fix an error",
             AiMode::Optimize => "Optimize query",
+            AiMode::ReviewSafety => "Review Prod safety",
             AiMode::ToPostgres => "Convert to PostgreSQL",
             AiMode::ToMySql => "Convert to MySQL",
             AiMode::ToSqlite => "Convert to SQLite",
@@ -233,6 +237,7 @@ impl AiPanel {
                 sql: text,
                 plan: None,
             },
+            AiMode::ReviewSafety => AiTask::ReviewSafety { sql: text },
             AiMode::ToPostgres => AiTask::ConvertDialect {
                 sql: text,
                 to: Dialect::Postgres,

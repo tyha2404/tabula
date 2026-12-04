@@ -1,7 +1,12 @@
-//! DDL & DML Viewer tool tab: generates `CREATE TABLE` DDL and DML
-//! templates (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) from the metadata
-//! catalog via `tabula-meta`.
+//! DDL Viewer tool tab: the exact `CREATE` statement of a schema object,
+//! read by introspection (`tabula-introspect` → `tabula-meta`): tables with
+//! their indexes, constraints, comments and triggers, views, materialized
+//! views, routines, triggers and sequences. Read-only, with Copy and
+//! "Open in console".
 
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -9,172 +14,296 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::*;
-use tabula_meta::{
-    Column as MetaColumn, Constraint, ConstraintKind, Table as MetaTable, generate_dml_templates,
-    generate_table_ddl,
-};
-use tabula_sql::TableMeta;
+use tabula_meta::SchemaObjects;
 
 use crate::connection_manager::Choice;
+use crate::metadata::{Metadata, ObjectsState};
+use crate::objects::{ObjectKind, ObjectRef, group_objects, object_ddl};
 use crate::tools::{ToolContext, ToolEvent};
+use crate::workspace::Workspace;
+
+/// Separates the parts of an object key in the object picker.
+const SEP: char = '\u{1f}';
+
+/// Open (or focus) a DDL viewer on one object.
+pub fn open_object_ddl(
+    ws: &mut Workspace,
+    target: ObjectRef,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(ctx) = ws.tool_context() else {
+        return;
+    };
+    let key = format!(
+        "ddl{SEP}{}{SEP}{}{SEP}{}{SEP}{}{SEP}{}",
+        target.database.as_deref().unwrap_or_default(),
+        target.schema,
+        target.kind.key(),
+        target.name,
+        target.extra.as_deref().unwrap_or_default()
+    );
+    let title = format!("DDL: {}", target.name);
+    ws.open_tool(key, title, window, cx, move |window, cx| {
+        cx.new(|cx| DdlViewerPanel::for_object(ctx, Some(target), window, cx))
+    });
+}
+
+fn object_key(kind: ObjectKind, name: &str, extra: Option<&str>) -> String {
+    format!(
+        "{}{SEP}{name}{SEP}{}",
+        kind.key(),
+        extra.unwrap_or_default()
+    )
+}
+
+fn parse_key(key: &str) -> Option<(ObjectKind, String, Option<String>)> {
+    let mut parts = key.splitn(3, SEP);
+    let kind = ObjectKind::from_key(parts.next()?)?;
+    let name = parts.next()?.to_owned();
+    let extra = parts.next().filter(|e| !e.is_empty()).map(str::to_owned);
+    Some((kind, name, extra))
+}
 
 pub struct DdlViewerPanel {
     ctx: ToolContext,
+    database: Option<String>,
+    meta: Entity<Metadata>,
     schema_select: Entity<SelectState<Vec<Choice<String>>>>,
-    table_select: Entity<SelectState<Vec<Choice<String>>>>,
+    object_select: Entity<SelectState<Vec<Choice<String>>>>,
     editor: Entity<EditorState>,
     current_sql: String,
+    /// Object to show once its schema is introspected.
+    wanted: Option<String>,
+    /// The objects the picker was filled from.
+    shown: Option<Arc<SchemaObjects>>,
+    status: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ToolEvent> for DdlViewerPanel {}
 
 impl DdlViewerPanel {
+    /// A viewer on the default database, starting at its current schema.
     pub fn new(ctx: ToolContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::for_object(ctx, None, window, cx)
+    }
+
+    pub fn for_object(
+        ctx: ToolContext,
+        target: Option<ObjectRef>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let database = target.as_ref().and_then(|t| t.database.clone());
+        let meta = ctx
+            .databases
+            .update(cx, |d, cx| d.metadata(database.as_deref(), cx));
         let schema_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
-        let table_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let object_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(false)
                 .language("sql")
         });
-
+        let subscriptions = vec![
+            cx.observe_in(&meta, window, |this, _, window, cx| this.sync(window, cx)),
+            cx.subscribe_in(
+                &schema_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice<String>>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(_)) = event {
+                        this.shown = None;
+                        this.wanted = None;
+                        this.sync(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &object_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice<String>>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(key)) = event {
+                        this.wanted = Some(key.clone());
+                        this.render_ddl(window, cx);
+                    }
+                },
+            ),
+        ];
         let mut this = Self {
             ctx,
-            schema_select: schema_select.clone(),
-            table_select: table_select.clone(),
+            database,
+            meta,
+            schema_select,
+            object_select,
             editor,
             current_sql: String::new(),
+            wanted: target
+                .as_ref()
+                .map(|t| object_key(t.kind, &t.name, t.extra.as_deref())),
+            shown: None,
+            status: None,
+            _subscriptions: subscriptions,
         };
-
-        cx.subscribe_in(
-            &schema_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<Choice<String>>>, window, cx| {
-                if let SelectEvent::Confirm(Some(schema)) = event {
-                    let schema = schema.clone();
-                    this.populate_tables(&schema, window, cx);
-                }
-            },
-        )
-        .detach();
-
-        cx.subscribe_in(
-            &table_select,
-            window,
-            |this, _, event: &SelectEvent<Vec<Choice<String>>>, window, cx| {
-                if let SelectEvent::Confirm(Some(table)) = event {
-                    let schema = this
-                        .schema_select
-                        .read(cx)
-                        .selected_value()
-                        .cloned()
-                        .unwrap_or_default();
-                    let table = table.clone();
-                    this.render_table_ddl(&schema, &table, window, cx);
-                }
-            },
-        )
-        .detach();
-
-        this.reload_catalog(window, cx);
+        this.fill_schemas(target.map(|t| t.schema), window, cx);
+        this.sync(window, cx);
         this
     }
 
-    fn reload_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let meta = self.ctx.databases.read(cx).default_metadata();
-        let catalog = meta.read(cx).catalog();
-        let schemas: Vec<Choice<String>> = catalog
+    fn selected_schema(&self, cx: &App) -> Option<String> {
+        self.schema_select.read(cx).selected_value().cloned()
+    }
+
+    /// Fill the schema picker (once the schema list is known).
+    fn fill_schemas(
+        &mut self,
+        prefer: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = self.meta.read(cx).catalog();
+        if catalog.schemas.is_empty() {
+            return;
+        }
+        let items: Vec<Choice<String>> = catalog
             .schemas
             .iter()
             .map(|s| Choice::new(s.name.clone(), s.name.clone()))
             .collect();
-        let default_ix = catalog
-            .default_schema
-            .as_deref()
-            .and_then(|def| schemas.iter().position(|c| c.value == def))
-            .or_else(|| (!schemas.is_empty()).then_some(0));
-        let selected_schema = default_ix.map(|ix| schemas[ix].value.clone());
-
+        let pick = prefer
+            .or_else(|| self.selected_schema(cx))
+            .or_else(|| catalog.default_schema.clone());
+        let ix = pick
+            .and_then(|p| items.iter().position(|c| c.value == p))
+            .or((!items.is_empty()).then_some(0));
         self.schema_select.update(cx, |s, cx| {
-            s.set_items(schemas, window, cx);
-            s.set_selected_index(default_ix.map(IndexPath::new), window, cx);
+            s.set_items(items, window, cx);
+            s.set_selected_index(ix.map(IndexPath::new), window, cx);
         });
-
-        if let Some(schema) = selected_schema {
-            self.populate_tables(&schema, window, cx);
-        } else {
-            self.set_output("-- No schemas loaded yet.".into(), window, cx);
-        }
     }
 
-    fn populate_tables(&mut self, schema_name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let meta = self.ctx.databases.read(cx).default_metadata();
-        let catalog = meta.read(cx).catalog();
-        let tables: Vec<Choice<String>> = catalog
-            .schema(schema_name)
-            .and_then(|s| s.tables.as_ref())
-            .map(|ts| {
-                ts.iter()
-                    .filter(|t| !t.view)
-                    .map(|t| Choice::new(t.name.clone(), t.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let first = (!tables.is_empty()).then_some(IndexPath::new(0));
-        let first_name = tables.first().map(|c| c.value.clone());
-
-        self.table_select.update(cx, |s, cx| {
-            s.set_items(tables, window, cx);
-            s.set_selected_index(first, window, cx);
-        });
-
-        if let Some(table_name) = first_name {
-            self.render_table_ddl(schema_name, &table_name, window, cx);
-        } else {
-            self.set_output(
-                format!("-- No tables loaded in schema `{schema_name}`.\n-- Expand it in the Explorer to load metadata."),
-                window,
-                cx,
-            );
+    /// Follow the metadata cache: load the schema's objects, refill the
+    /// object picker when they (re)load.
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.schema_select.read(cx).selected_value().is_none() {
+            self.fill_schemas(None, window, cx);
         }
+        let Some(schema) = self.selected_schema(cx) else {
+            self.status = Some("Loading schemas…".into());
+            cx.notify();
+            return;
+        };
+        let state = self.meta.read(cx).objects(&schema).cloned();
+        match state {
+            None => {
+                self.meta.update(cx, |m, cx| m.ensure_objects(&schema, cx));
+                self.status = Some(format!("Reading {schema}…"));
+            }
+            Some(ObjectsState::Loading(_)) => self.status = Some(format!("Reading {schema}…")),
+            Some(ObjectsState::Failed(e)) => {
+                self.status = None;
+                self.set_output(format!("-- Cannot read {schema}: {e}"), window, cx);
+            }
+            Some(ObjectsState::Ready(objects)) => {
+                self.status = None;
+                if !self
+                    .shown
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &objects))
+                {
+                    self.fill_objects(objects, window, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
-    fn render_table_ddl(
+    fn fill_objects(
         &mut self,
-        schema_name: &str,
-        table_name: &str,
+        objects: Arc<SchemaObjects>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let meta = self.ctx.databases.read(cx).default_metadata();
-        let catalog = meta.read(cx).catalog();
-        let found = catalog
-            .schema(schema_name)
-            .and_then(|s| s.tables.as_ref())
-            .and_then(|ts| ts.iter().find(|t| t.name == table_name))
-            .cloned();
+        let driver = self.ctx.kind();
+        // Tables and views straight from introspection.
+        let tables: Vec<tabula_sql::TableMeta> = objects
+            .tables
+            .iter()
+            .map(|t| tabula_sql::TableMeta {
+                name: t.name.clone(),
+                columns: Vec::new(),
+                view: false,
+            })
+            .chain(objects.views.iter().map(|v| tabula_sql::TableMeta {
+                name: v.name.clone(),
+                columns: Vec::new(),
+                view: true,
+            }))
+            .collect();
+        let items: Vec<Choice<String>> = group_objects(driver, &tables, Some(&objects))
+            .into_iter()
+            .flat_map(|g| {
+                g.items.into_iter().map(move |i| {
+                    Choice::new(
+                        object_key(g.kind, &i.name, i.extra.as_deref()),
+                        format!("{}  ·  {}", i.label, g.kind.label()),
+                    )
+                })
+            })
+            .collect();
+        let wanted = self
+            .wanted
+            .clone()
+            .or_else(|| self.object_select.read(cx).selected_value().cloned());
+        let ix = wanted
+            .and_then(|w| items.iter().position(|c| c.value == w))
+            .or((!items.is_empty()).then_some(0));
+        let empty = items.is_empty();
+        self.object_select.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            s.set_selected_index(ix.map(IndexPath::new), window, cx);
+        });
+        self.shown = Some(objects);
+        if empty {
+            self.set_output("-- This schema has no objects.".into(), window, cx);
+        } else {
+            self.render_ddl(window, cx);
+        }
+    }
 
-        let Some(table_meta) = found else {
-            self.set_output(
-                format!("-- Table `{schema_name}.{table_name}` not found in cache."),
-                window,
-                cx,
-            );
+    fn render_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(objects), Some(schema)) = (self.shown.clone(), self.selected_schema(cx)) else {
             return;
         };
+        let Some(key) = self.object_select.read(cx).selected_value().cloned() else {
+            return;
+        };
+        let Some((kind, name, extra)) = parse_key(&key) else {
+            return;
+        };
+        let target = ObjectRef {
+            database: self.database.clone(),
+            schema,
+            kind,
+            name,
+            extra,
+        };
+        let text = object_ddl(self.ctx.kind(), &objects, &target).unwrap_or_else(|| {
+            format!(
+                "-- {} {} was not found. Refresh to read the schema again.",
+                kind.label(),
+                target.name
+            )
+        });
+        self.set_output(text, window, cx);
+    }
 
-        let meta_table = to_meta_table(&table_meta);
-        let dialect = self.ctx.dialect();
-        let schema_opt = (!schema_name.is_empty()).then_some(schema_name);
-        let ddl = generate_table_ddl(dialect, schema_opt, &meta_table);
-        let dml = generate_dml_templates(dialect, schema_opt, &meta_table);
-
-        let full = format!(
-            "-- DDL\n{ddl}\n\n-- DML Templates\n{}\n\n{}\n\n{}\n\n{}\n",
-            dml.select, dml.insert, dml.update, dml.delete
-        );
-        self.set_output(full, window, cx);
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(schema) = self.selected_schema(cx) {
+            self.wanted = self.object_select.read(cx).selected_value().cloned();
+            crate::objects::refresh_schema(&self.ctx, self.database.as_deref(), &schema, cx);
+        }
     }
 
     fn set_output(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,42 +311,6 @@ impl DdlViewerPanel {
         self.editor
             .update(cx, |e, cx| e.set_value(text, window, cx));
         cx.notify();
-    }
-}
-
-fn to_meta_table(t: &TableMeta) -> MetaTable {
-    let pk_cols: Vec<String> = t
-        .columns
-        .iter()
-        .filter(|c| c.primary_key)
-        .map(|c| c.name.clone())
-        .collect();
-    let constraints = if pk_cols.is_empty() {
-        Vec::new()
-    } else {
-        vec![Constraint {
-            name: format!("{}_pkey", t.name),
-            kind: ConstraintKind::PrimaryKey { columns: pk_cols },
-        }]
-    };
-    MetaTable {
-        name: t.name.clone(),
-        columns: t
-            .columns
-            .iter()
-            .map(|c| MetaColumn {
-                name: c.name.clone(),
-                type_name: c.type_name.clone(),
-                nullable: c.nullable,
-                default: None,
-                primary_key: c.primary_key,
-                auto_increment: false,
-                comment: None,
-            })
-            .collect(),
-        indexes: Vec::new(),
-        constraints,
-        comment: None,
     }
 }
 
@@ -235,7 +328,7 @@ impl Render for DdlViewerPanel {
                     .py_2()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().text_sm().font_semibold().child("DDL Viewer"))
+                    .child(div().text_sm().font_semibold().child("DDL"))
                     .child(
                         div()
                             .w(px(180.))
@@ -243,18 +336,21 @@ impl Render for DdlViewerPanel {
                     )
                     .child(
                         div()
-                            .w(px(220.))
-                            .child(Select::new(&self.table_select).small()),
+                            .w(px(320.))
+                            .child(Select::new(&self.object_select).small()),
                     )
                     .child(
                         Button::new("ddl-refresh")
                             .small()
                             .ghost()
                             .icon(IconName::RefreshCw)
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reload_catalog(window, cx);
-                            })),
+                            .tooltip("Read the schema again")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                    )
+                    .children(
+                        self.status
+                            .clone()
+                            .map(|s| div().text_sm().text_color(theme.muted_foreground).child(s)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -273,23 +369,46 @@ impl Render for DdlViewerPanel {
                         Button::new("ddl-console")
                             .small()
                             .primary()
-                            .icon(IconName::Play)
-                            .label("Open in Console")
+                            .icon(IconName::SquareTerminal)
+                            .label("Open in console")
                             .disabled(!has_sql)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let title = this
-                                    .table_select
+                                    .object_select
                                     .read(cx)
                                     .selected_value()
-                                    .map(|t| format!("DDL: {t}"));
+                                    .and_then(|k| parse_key(k))
+                                    .map(|(_, name, _)| format!("DDL: {name}"));
                                 cx.emit(ToolEvent::OpenInConsole {
-                                    title,
+                                    title: Some(title.unwrap_or_else(|| "DDL".into())),
                                     sql: this.current_sql.clone(),
                                     run: false,
                                 });
                             })),
                     ),
             )
-            .child(div().flex_1().p_2().child(Editor::new(&self.editor)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_2()
+                    .child(Editor::new(&self.editor).readonly(true).h_full()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ObjectKind, object_key, parse_key};
+
+    #[test]
+    fn object_keys_round_trip() {
+        let k = object_key(ObjectKind::Routine, "f", Some("f(a int)"));
+        assert_eq!(
+            parse_key(&k),
+            Some((ObjectKind::Routine, "f".into(), Some("f(a int)".into())))
+        );
+        let k = object_key(ObjectKind::Table, "t", None);
+        assert_eq!(parse_key(&k), Some((ObjectKind::Table, "t".into(), None)));
     }
 }

@@ -140,13 +140,15 @@ pub enum AiProviderChoice {
     Anthropic,
     Google,
     Openai,
+    Local,
 }
 
 impl AiProviderChoice {
-    pub const ALL: [AiProviderChoice; 3] = [
+    pub const ALL: [AiProviderChoice; 4] = [
         AiProviderChoice::Anthropic,
         AiProviderChoice::Google,
         AiProviderChoice::Openai,
+        AiProviderChoice::Local,
     ];
 }
 

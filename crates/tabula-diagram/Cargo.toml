@@ -9,3 +9,4 @@ serde = { version = "1", features = ["derive"] }
 tabula-meta = { path = "../tabula-meta" }
 tabula-core = { path = "../tabula-core" }
 tabula-sql = { path = "../tabula-sql" }
+serde_json = "1"

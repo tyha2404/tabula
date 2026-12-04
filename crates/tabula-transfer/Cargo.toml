@@ -10,8 +10,12 @@ tabula-export = { workspace = true }
 async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
+calamine = "0.39"
+serde_json = "1"
+serde = "1"
 
 [dev-dependencies]
 tabula-drivers = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
+rust_xlsxwriter = "0.92"

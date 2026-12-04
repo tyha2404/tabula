@@ -421,6 +421,12 @@ impl QueryModel {
             let table = format_table_ref(&self.tables[t], dialect);
             match kind {
                 Some(kind) => {
+                    if kind == JoinKind::Full && dialect == Dialect::MySql {
+                        warnings.push(format!(
+                            "MySQL has no FULL JOIN; the join to {} will not run there",
+                            self.tables[t].qualifier()
+                        ));
+                    }
                     let on = if conditions.len() > 1 {
                         conditions
                             .iter()
@@ -1907,5 +1913,29 @@ mod tests {
             assert!(warnings.is_empty(), "{sql}\n{warnings:?}");
             assert_eq!(back, model, "{sql}");
         }
+    }
+
+    #[test]
+    fn full_join_is_flagged_on_mysql() {
+        let mut m = QueryModel::default();
+        for name in ["a", "b"] {
+            m.tables.push(QbTable {
+                schema: None,
+                name: name.into(),
+                alias: None,
+            });
+        }
+        m.joins.push(QbJoin {
+            kind: JoinKind::Full,
+            left_table: "a".into(),
+            left_column: "id".into(),
+            right_table: "b".into(),
+            right_column: "a_id".into(),
+        });
+        let (sql, warnings) = m.to_sql_with_warnings(Dialect::MySql);
+        assert!(sql.contains("FULL JOIN b ON a.id = b.a_id"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("FULL JOIN"));
+        assert!(m.to_sql_with_warnings(Dialect::Postgres).1.is_empty());
     }
 }

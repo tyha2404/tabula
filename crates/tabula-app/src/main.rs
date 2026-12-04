@@ -2,11 +2,13 @@
 
 mod ai;
 mod assets;
+mod bookmarks;
 mod column_filter;
 mod completion;
 mod connection_manager;
 mod connections;
 mod console;
+mod data_tools;
 mod databases;
 mod ddl_viewer;
 mod diagram_view;
@@ -16,10 +18,13 @@ mod grid;
 mod history;
 mod inspections;
 mod metadata;
+mod objects;
+mod query_builder_view;
 mod results;
 mod runtime;
 mod server_monitor;
 mod settings;
+mod table_designer;
 mod tools;
 mod workspace;
 
@@ -49,6 +54,7 @@ gpui_kit::actions!(
         ExplainAnalyze,
         RenameSymbol,
         AskAi,
+        AddBookmark,
         Quit
     ]
 );
@@ -161,6 +167,7 @@ fn main() {
                 KeyBinding::new(primary!("shift-e"), ExplainAnalyze, Some("Workspace")),
                 KeyBinding::new("shift-f6", RenameSymbol, Some("Workspace")),
                 KeyBinding::new(primary!("i"), AskAi, Some("Workspace")),
+                KeyBinding::new(primary!("d"), AddBookmark, Some("Workspace")),
                 KeyBinding::new(primary!("c"), CopySelection, Some("ResultGrid")),
                 KeyBinding::new("f2", EditCell, Some("ResultGrid")),
                 KeyBinding::new(primary!("s"), SubmitEdits, Some("ResultGrid")),

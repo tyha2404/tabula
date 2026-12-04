@@ -16,13 +16,24 @@
 //! [`ImportMode::TruncateFirst`]).
 //!
 //! Implementations: [`DriverSource`] / [`DriverSink`] over any
-//! [`tabula_core::Connection`], and [`CsvSource`] / [`CsvSink`] for files.
+//! [`tabula_core::Connection`]; [`CsvSource`] / [`CsvSink`],
+//! [`ExcelSource`] (.xlsx / .xls / .ods), [`JsonSource`] (array of objects or
+//! JSON Lines) and [`ExportSink`] (any `tabula-export` format, optionally
+//! gzipped) for files.
 
+mod convert;
 mod csv;
 mod driver;
+mod excel;
+mod export;
+mod json;
 
+pub use convert::Conversion;
 pub use csv::{CsvSink, CsvSource};
 pub use driver::{DriverSink, DriverSource};
+pub use excel::{ExcelSource, sheet_names};
+pub use export::ExportSink;
+pub use json::JsonSource;
 
 use async_trait::async_trait;
 use tabula_core::{Column, Error, QueryError, Result, Row};
@@ -35,6 +46,29 @@ pub enum ImportMode {
     /// Empty the target first (in the same transaction for database sinks,
     /// so a failed transfer keeps the old rows).
     TruncateFirst,
+    /// Insert new rows and update the rows whose key already exists
+    /// (PostgreSQL / SQLite `ON CONFLICT … DO UPDATE`, MySQL
+    /// `ON DUPLICATE KEY UPDATE`); see [`DriverSink::with_key_columns`].
+    Upsert,
+}
+
+/// What a sink does with a row the target rejects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrorPolicy {
+    /// Fail the whole transfer (nothing is kept: all or nothing).
+    #[default]
+    Stop,
+    /// Skip the row, remember why, and go on ([`RowError`]).
+    Skip,
+}
+
+/// A row that was not written, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowError {
+    /// 1-based position of the row in the source (data rows, after any
+    /// header line).
+    pub row: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

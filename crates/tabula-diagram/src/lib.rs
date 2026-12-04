@@ -1,6 +1,8 @@
 //! Interactive ER Diagram model, reverse engineering from `tabula-meta`, and layout.
 
+pub mod persist;
 pub mod query_canvas;
+pub mod render;
 
 use std::collections::{HashMap, HashSet};
 
@@ -126,7 +128,7 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
             })
             .collect();
 
-        let height = 36.0 + (columns.len() as f32) * 22.0;
+        let height = render::node_height(columns.len());
         nodes.push(DiagramNode {
             table: table.name.clone(),
             x: 0.0,
@@ -144,6 +146,54 @@ pub fn from_schema(objects: &SchemaObjects) -> Diagram {
         schema: objects.schema.clone(),
         nodes,
         edges,
+    }
+}
+
+/// Whether `name` matches the table filter `filter`: a list of patterns
+/// separated by commas or whitespace, where `*` matches any run of
+/// characters (case-insensitive). An empty filter matches every table.
+pub fn table_matches(filter: &str, name: &str) -> bool {
+    let mut patterns = filter
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .peekable();
+    if patterns.peek().is_none() {
+        return true;
+    }
+    let name = name.to_lowercase();
+    patterns.any(|p| glob_match(&p.to_lowercase(), &name))
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) || !text[first.len()..].ends_with(last) {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+/// `objects` reduced to the tables matching `filter` (see [`table_matches`]).
+pub fn filter_tables(objects: &SchemaObjects, filter: &str) -> SchemaObjects {
+    SchemaObjects {
+        schema: objects.schema.clone(),
+        tables: objects
+            .tables
+            .iter()
+            .filter(|t| table_matches(filter, &t.name))
+            .cloned()
+            .collect(),
+        ..SchemaObjects::default()
     }
 }
 
@@ -171,6 +221,8 @@ const MARGIN: f32 = 24.0;
 const LAYER_GAP: f32 = 80.0;
 const NODE_GAP: f32 = 40.0;
 const SWEEPS: usize = 8;
+/// Layers up to this tall are never wrapped into several columns.
+const MIN_COLUMN_HEIGHT: f32 = 900.0;
 
 /// Layered (Sugiyama-style) auto-layout.
 ///
@@ -181,7 +233,8 @@ const SWEEPS: usize = 8;
 /// 3. Within each layer, tables are ordered by the barycenter of their neighbours in the
 ///    adjacent layers (alternating down / up sweeps) to reduce edge crossings.
 /// 4. Layers are placed left to right and stacked vertically with fixed gaps, so boxes
-///    never overlap. Tables without any relationship are placed in a grid to the right.
+///    never overlap; a layer much taller than the layout is wide wraps into several
+///    adjacent columns. Tables without any relationship are placed in a grid to the right.
 pub fn auto_layout(nodes: &mut [DiagramNode], edges: &[DiagramEdge]) {
     let n = nodes.len();
     if n == 0 {
@@ -232,20 +285,46 @@ pub fn auto_layout(nodes: &mut [DiagramNode], edges: &[DiagramEdge]) {
 
     order_by_barycenter(&mut layers, &neighbours, &rank);
 
-    // Coordinates.
-    let mut x = MARGIN;
-    let layer_heights: Vec<f32> = layers
+    // Coordinates. A layer taller than the target height is wrapped into
+    // several adjacent columns (in order), so wide fan-outs (one parent with
+    // a hundred children) keep a sensible aspect ratio.
+    let area: f32 = connected
+        .iter()
+        .map(|&i| (nodes[i].width + NODE_GAP) * (nodes[i].height + NODE_GAP))
+        .sum();
+    let max_height = (area * 0.75).sqrt().max(MIN_COLUMN_HEIGHT);
+    let mut columns: Vec<Vec<usize>> = Vec::new();
+    for layer in &layers {
+        let mut current: Vec<usize> = Vec::new();
+        let mut height = 0.0f32;
+        for &i in layer {
+            if !current.is_empty() && height + NODE_GAP + nodes[i].height > max_height {
+                columns.push(std::mem::take(&mut current));
+            }
+            height = if current.is_empty() {
+                nodes[i].height
+            } else {
+                height + NODE_GAP + nodes[i].height
+            };
+            current.push(i);
+        }
+        if !current.is_empty() {
+            columns.push(current);
+        }
+    }
+    let column_heights: Vec<f32> = columns
         .iter()
         .map(|l| {
             l.iter().map(|&i| nodes[i].height).sum::<f32>()
                 + NODE_GAP * l.len().saturating_sub(1) as f32
         })
         .collect();
-    let tallest = layer_heights.iter().copied().fold(0.0f32, f32::max);
-    for (layer, h) in layers.iter().zip(&layer_heights) {
+    let tallest = column_heights.iter().copied().fold(0.0f32, f32::max);
+    let mut x = MARGIN;
+    for (column, h) in columns.iter().zip(&column_heights) {
         let mut y = MARGIN + (tallest - h) / 2.0;
         let mut width = 0.0f32;
-        for &i in layer {
+        for &i in column {
             nodes[i].x = x;
             nodes[i].y = y;
             y += nodes[i].height + NODE_GAP;
@@ -395,6 +474,69 @@ fn order_by_barycenter(layers: &mut [Vec<usize>], neighbours: &[Vec<usize>], ran
 mod tests {
     use super::*;
     use tabula_meta::{Column, Constraint, Table};
+
+    #[test]
+    fn wraps_tall_layers_into_columns() {
+        // One parent with 120 children: the children layer wraps.
+        let node = |name: String| DiagramNode {
+            table: name,
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: render::node_height(4),
+            columns: vec![],
+            group_color: None,
+        };
+        let mut nodes = vec![node("root".into())];
+        let mut edges = Vec::new();
+        for i in 0..120 {
+            nodes.push(node(format!("c{i}")));
+            edges.push(DiagramEdge {
+                name: format!("fk{i}"),
+                from_table: format!("c{i}"),
+                from_columns: vec![],
+                to_table: "root".into(),
+                to_columns: vec![],
+                cardinality: Cardinality::OneToMany,
+            });
+        }
+        auto_layout(&mut nodes, &edges);
+        let (x0, y0, x1, y1) = nodes
+            .iter()
+            .fold((f32::MAX, f32::MAX, 0.0f32, 0.0f32), |b, n| {
+                (
+                    b.0.min(n.x),
+                    b.1.min(n.y),
+                    b.2.max(n.x + n.width),
+                    b.3.max(n.y + n.height),
+                )
+            });
+        let (w, h) = (x1 - x0, y1 - y0);
+        assert!(h < 3.0 * w, "layout is {w} x {h}");
+        // Children stay right of their parent.
+        assert!(nodes[1..].iter().all(|n| n.x > nodes[0].x));
+        for (i, a) in nodes.iter().enumerate() {
+            for b in &nodes[i + 1..] {
+                let apart = a.x + a.width <= b.x
+                    || b.x + b.width <= a.x
+                    || a.y + a.height <= b.y
+                    || b.y + b.height <= a.y;
+                assert!(apart, "{} overlaps {}", a.table, b.table);
+            }
+        }
+    }
+
+    #[test]
+    fn filters_tables_by_glob_list() {
+        assert!(table_matches("", "anything"));
+        assert!(table_matches("s11_*", "S11_orders"));
+        assert!(!table_matches("s11_*", "orders"));
+        assert!(table_matches("users, *_items", "order_items"));
+        assert!(table_matches("a*b*c", "axxbyyc"));
+        assert!(!table_matches("a*b*c", "axxc"));
+        assert!(table_matches("orders", "orders"));
+        assert!(!table_matches("orders", "orders2"));
+    }
 
     #[test]
     fn reverse_engineers_tables_and_edges() {

@@ -9,7 +9,7 @@ gpui_kit::assets::icon_assets!(
     [
         Check, Clock, Close, Columns3, Copy, Crosshair, Funnel, Search, X, Database, Download, Eye,
         KeyRound, ListVideo, Network, PanelRight, Play, Plug, Plus, RefreshCw, Server, Settings,
-        Square, Table, Trash, Undo2, Unplug
+        Square, Table, Trash, Undo2, Unplug, Braces, Hash, Layers, Pencil, Zap
     ]
 );
 

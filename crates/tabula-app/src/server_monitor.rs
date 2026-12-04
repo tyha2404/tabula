@@ -3,14 +3,24 @@
 //! connections.
 
 use futures::StreamExt as _;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, h_flex,
+    v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use tabula_core::{DriverKind, QueryEvent, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::notification::Notification;
+use tabula_core::{Connection, DriverKind, QueryEvent, Value};
 use tabula_drivers::admin::{
-    ProcessInfo, kill_connection_sql, kill_query_sql, list_processes_sql, parse_process_id,
+    ProcessInfo, build_backup_command, kill_connection_sql, kill_query_sql, list_processes_sql,
+    parse_process_id,
 };
 
 use crate::tools::{ToolContext, ToolEvent};
@@ -20,8 +30,15 @@ pub struct ServerMonitorPanel {
     processes: Vec<ProcessInfo>,
     loading: bool,
     error: Option<String>,
+    /// Session reused for listing and killing (opened on first use).
+    session: Option<Arc<dyn Connection>>,
+    /// Refresh every few seconds while on.
+    auto_refresh: bool,
+    _auto: Option<Task<()>>,
     _task: Option<Task<()>>,
 }
+
+const AUTO_REFRESH: Duration = Duration::from_secs(3);
 
 impl EventEmitter<ToolEvent> for ServerMonitorPanel {}
 
@@ -32,6 +49,9 @@ impl ServerMonitorPanel {
             processes: Vec::new(),
             loading: false,
             error: None,
+            session: None,
+            auto_refresh: false,
+            _auto: None,
             _task: None,
         };
         this.refresh(window, cx);
@@ -49,9 +69,13 @@ impl ServerMonitorPanel {
         let ctx = self.ctx.clone();
         let kind = ctx.kind();
         let sql = list_processes_sql(kind);
+        let session = self.session.clone();
 
         let task = crate::runtime::run(async move {
-            let conn = ctx.open(None).await?;
+            let conn = match session {
+                Some(c) => c,
+                None => ctx.open(None).await?,
+            };
             let mut stream = conn.execute(sql, 200).await?;
             let mut cols: Vec<String> = Vec::new();
             let mut rows_out = Vec::new();
@@ -71,7 +95,7 @@ impl ServerMonitorPanel {
                     QueryEvent::Done { .. } => {}
                 }
             }
-            Ok(rows_out)
+            Ok((conn, rows_out))
         });
 
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -80,11 +104,15 @@ impl ServerMonitorPanel {
                 this.loading = false;
                 this._task = None;
                 match result {
-                    Ok(list) => {
+                    Ok((conn, list)) => {
+                        this.session = Some(conn);
                         this.processes = list;
                         this.error = None;
                     }
-                    Err(e) => this.error = Some(e.to_string()),
+                    Err(e) => {
+                        this.session = None; // reconnect next time
+                        this.error = Some(e.to_string());
+                    }
                 }
                 cx.notify();
             })
@@ -92,10 +120,124 @@ impl ServerMonitorPanel {
         }));
     }
 
+    /// Ask before cancelling a query or killing a session.
+    fn confirm_kill(
+        &mut self,
+        what: &'static str,
+        process: &ProcessInfo,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let detail = format!(
+            "{} — session {} ({}{}).\n\n{}\n\nSQL: {sql}",
+            what,
+            process.id,
+            process.user,
+            process
+                .db
+                .as_deref()
+                .map(|d| format!(" @ {d}"))
+                .unwrap_or_default(),
+            process.info.chars().take(200).collect::<String>(),
+        );
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            let sql = sql.clone();
+            alert
+                .ok_variant(ButtonVariant::Danger)
+                .title(format!("{what}?"))
+                .description(detail.clone())
+                .show_cancel(true)
+                .ok_text(what)
+                .on_ok(move |_, window, cx| {
+                    let sql = sql.clone();
+                    this.update(cx, |p, cx| p.run_kill(sql, window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn set_auto_refresh(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_refresh = on;
+        self._auto = on.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTO_REFRESH).await;
+                    let alive = this
+                        .update_in(cx, |this, window, cx| this.refresh(window, cx))
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+        });
+        cx.notify();
+    }
+
+    /// Dump the database with the server's own tool (pg_dump / mysqldump /
+    /// sqlite3) into a file the user picks.
+    fn backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config: tabula_core::ConnectionConfig = (*self.ctx.source).clone();
+        if config.ssh.is_some() {
+            window.push_notification(
+                Notification::warning("Backup through an SSH tunnel is not supported yet."),
+                cx,
+            );
+            return;
+        }
+        let base = config.database.clone().unwrap_or_else(|| "backup".into());
+        let base = std::path::Path::new(&base)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(base);
+        let dir = dirs::home_dir().unwrap_or_else(|| ".".into());
+        let picked = cx.prompt_for_new_path(&dir, Some(&format!("{base}.sql")));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let target = path.display().to_string();
+            let result = crate::runtime::blocking(move || -> Result<(), String> {
+                let cmd = build_backup_command(&config, &target).map_err(|e| e.to_string())?;
+                let out = std::process::Command::new(cmd.program)
+                    .args(&cmd.args)
+                    .envs(cmd.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .output()
+                    .map_err(|e| format!("cannot run {} (is it installed?): {e}", cmd.program))?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+                }
+                // pg_dump / mysqldump write to stdout; sqlite3 writes the file itself.
+                if !out.stdout.is_empty() {
+                    std::fs::write(&target, &out.stdout).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await;
+            let note = match result {
+                Ok(Ok(())) => {
+                    Notification::success(format!("Backup written to {}", path.display()))
+                }
+                Ok(Err(e)) => Notification::error(format!("Backup failed: {e}")),
+                Err(e) => Notification::error(format!("Backup failed: {e}")),
+            };
+            cx.update(|window, cx| window.push_notification(note, cx))
+                .ok();
+        })
+        .detach();
+    }
+
     fn run_kill(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         let ctx = self.ctx.clone();
+        let session = self.session.clone();
         let task = crate::runtime::run(async move {
-            let conn = ctx.open(None).await?;
+            let conn = match session {
+                Some(c) => c,
+                None => ctx.open(None).await?,
+            };
             let mut stream = conn.execute(&sql, 10).await?;
             while let Some(ev) = stream.next().await {
                 ev?;
@@ -195,12 +337,32 @@ impl Render for ServerMonitorPanel {
                             })),
                     )
                     .child(
+                        Button::new("mon-auto")
+                            .small()
+                            .ghost()
+                            .label("Auto refresh")
+                            .selected(self.auto_refresh)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let on = !this.auto_refresh;
+                                this.set_auto_refresh(on, window, cx);
+                            })),
+                    )
+                    .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!("{count} active entries")),
                     )
-                    .child(div().flex_1()),
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("mon-backup")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Download)
+                            .label("Backup…")
+                            .tooltip("Dump with pg_dump / mysqldump / sqlite3 (external tools)")
+                            .on_click(cx.listener(|this, _, window, cx| this.backup(window, cx))),
+                    ),
             )
             .when_some(self.error.clone(), |this, err| {
                 this.child(
@@ -239,6 +401,7 @@ impl Render for ServerMonitorPanel {
                     .overflow_scroll()
                     .children(self.processes.iter().enumerate().map(|(ix, p)| {
                         let pid = parse_process_id(&p.id).ok();
+                        let (p_cancel, p_kill) = (p.clone(), p.clone());
                         let cancel_sql = pid.and_then(|id| kill_query_sql(kind, id));
                         let kill_sql = pid.and_then(|id| kill_connection_sql(kind, id));
                         h_flex()
@@ -264,7 +427,7 @@ impl Render for ServerMonitorPanel {
                                     .flex_1()
                                     .font_family("monospace")
                                     .truncate()
-                                    .child(p.info.clone()),
+                                    .child(p.info.split_whitespace().collect::<Vec<_>>().join(" ")),
                             )
                             .when(can_kill, |this| {
                                 this.child(
@@ -279,7 +442,13 @@ impl Render for ServerMonitorPanel {
                                                     .label("Cancel")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.run_kill(sql.clone(), window, cx);
+                                                            this.confirm_kill(
+                                                                "Cancel query",
+                                                                &p_cancel,
+                                                                sql.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
                                                         },
                                                     )),
                                             )
@@ -292,7 +461,13 @@ impl Render for ServerMonitorPanel {
                                                     .label("Kill")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
-                                                            this.run_kill(sql.clone(), window, cx);
+                                                            this.confirm_kill(
+                                                                "Kill session",
+                                                                &p_kill,
+                                                                sql.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
                                                         },
                                                     )),
                                             )

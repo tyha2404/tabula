@@ -68,7 +68,8 @@ pub fn list_processes_sql(kind: DriverKind) -> &'static str {
              datname AS db, COALESCE(state, '') AS state, \
              COALESCE(EXTRACT(EPOCH FROM (now() - query_start))::bigint, 0) AS time_sec, \
              COALESCE(query, '') AS info \
-             FROM pg_stat_activity WHERE pid <> pg_backend_pid() ORDER BY query_start NULLS LAST"
+             FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type = 'client backend' \
+             ORDER BY query_start NULLS LAST"
         }
         DriverKind::MySql => "SHOW FULL PROCESSLIST",
         DriverKind::Sqlite => "PRAGMA database_list",

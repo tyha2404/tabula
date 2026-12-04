@@ -603,13 +603,15 @@ impl Render for SettingsPanel {
                                         this.save_ai_key(window, cx)
                                     })),
                             )
-                            .child(div().text_xs().text_color(muted).child(
+                            .child(div().text_xs().text_color(muted).child({
+                                let requires_key = self.selected_ai_provider(cx).requires_api_key();
                                 match self.ai_key_saved {
                                     None => "",
                                     Some(true) => "a key is saved",
+                                    Some(false) if !requires_key => "optional (not needed locally)",
                                     Some(false) => "no key saved",
-                                },
-                            ))
+                                }
+                            }))
                             .into_any_element(),
                     ))
                     .child(section("ABOUT"))

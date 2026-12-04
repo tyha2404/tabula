@@ -3,9 +3,12 @@
 //! Cells hold full values: binary data is written as complete hex
 //! (`0x` + two lowercase digits per byte), NULL as
 //! `<td class="null">NULL</td>` (styled grey italic) so it is distinct from
-//! an empty string (`<td></td>`). PDF output is not provided: render the
-//! HTML and print it (the page size and orientation are set with `@page`).
+//! an empty string (`<td></td>`). [`render_pdf`] produces a paginated PDF
+//! with an embedded Unicode font.
 
+mod pdf;
+
+pub use pdf::render_pdf;
 use serde::{Deserialize, Serialize};
 use tabula_core::{Column, Row, Value};
 

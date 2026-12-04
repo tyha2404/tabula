@@ -3,6 +3,7 @@
 //! transaction control.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{
@@ -21,7 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tabula_config::HistoryEntry;
-use tabula_core::{CancelHandle, Connection, Environment, Error, QueryEvent, Row};
+use tabula_core::{CancelHandle, Connection, Environment, Error, QueryEvent, Row, Value};
 use tabula_sql::{Dialect, StatementKind, TxControl};
 
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -52,6 +53,18 @@ pub enum TxMode {
 pub enum ConsoleEvent {
     /// The SQL text changed (for autosave).
     TextChanged,
+    /// Run `sql` in a new console named `title`, on `database`.
+    OpenQuery {
+        title: String,
+        sql: String,
+        database: Option<String>,
+    },
+    /// Export every row of `sql` (re-run on `database`) to a file.
+    ExportAll {
+        sql: String,
+        table: Option<String>,
+        database: Option<String>,
+    },
 }
 
 /// One statement to execute, with where it came from in the editor.
@@ -64,6 +77,8 @@ struct Planned {
     /// Runs after the others even when one of them failed (e.g. the
     /// ROLLBACK that undoes an EXPLAIN ANALYZE).
     cleanup: bool,
+    /// Bind values for the placeholders of `sql` (in order).
+    bind: Vec<Value>,
 }
 
 struct Running {
@@ -92,6 +107,8 @@ pub struct ConsoleTab {
     running: Option<Running>,
     /// Debounced re-inspection after an edit.
     inspect_task: Option<Task<()>>,
+    /// Last values given for query parameters, by name.
+    param_values: HashMap<String, String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -159,6 +176,20 @@ impl ConsoleTab {
                     } => {
                         this.save_edits(*set_ix, table.clone(), changes.clone(), window, cx);
                     }
+                    ResultsEvent::OpenQuery { title, sql } => {
+                        cx.emit(ConsoleEvent::OpenQuery {
+                            title: title.clone(),
+                            sql: sql.clone(),
+                            database: this.database.clone(),
+                        });
+                    }
+                    ResultsEvent::ExportAll { sql, table } => {
+                        cx.emit(ConsoleEvent::ExportAll {
+                            sql: sql.clone(),
+                            table: table.clone(),
+                            database: this.database.clone(),
+                        });
+                    }
                     ResultsEvent::ReloadServer { sql, count_sql } => {
                         let dialect = this.dialect();
                         let plan = std::iter::once(sql.clone())
@@ -166,6 +197,7 @@ impl ConsoleTab {
                             .map(|sql| Planned {
                                 kind: tabula_sql::analyze(&sql, dialect).kind,
                                 cleanup: false,
+                                bind: Vec::new(),
                                 sql,
                                 offset: None,
                             })
@@ -177,22 +209,14 @@ impl ConsoleTab {
             cx.subscribe_in(
                 &editor,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::PressEnter {
-                        secondary: true,
-                        shift,
-                    } => {
-                        if *shift {
-                            this.run_script(window, cx);
-                        } else {
-                            this.run_statement(window, cx);
-                        }
-                    }
-                    InputEvent::Change => {
+                // Ctrl+Enter / Ctrl+Shift+Enter are the workspace's
+                // RunStatement / RunScript key bindings; handling the
+                // editor's PressEnter too would run everything twice.
+                |this, _, event: &InputEvent, _, cx| {
+                    if let InputEvent::Change = event {
                         this.schedule_inspect(cx);
                         cx.emit(ConsoleEvent::TextChanged);
                     }
-                    _ => {}
                 },
             ),
         ];
@@ -217,6 +241,7 @@ impl ConsoleTab {
             in_transaction: false,
             running: None,
             inspect_task: None,
+            param_values: HashMap::new(),
             _subscriptions: subscriptions,
         };
         this.schedule_inspect(cx);
@@ -434,6 +459,7 @@ impl ConsoleTab {
 
     /// Rename the alias or CTE under the cursor across its statement.
     pub fn rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_overlays(cx);
         let dialect = self.dialect();
         let (sql, offset) = {
             let e = self.editor.read(cx);
@@ -475,8 +501,8 @@ impl ConsoleTab {
             window.close_dialog(cx);
         };
         let field = input.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            field.update(cx, |i, cx| i.focus(window, cx));
+        let focus = field.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
             let ok_input = field.clone();
             let apply = apply.clone();
             dialog
@@ -493,6 +519,9 @@ impl ConsoleTab {
                     ),
                 )
         });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |i, cx| i.focus(window, cx));
+        });
     }
 
     /// Re-run the inspections shortly after the last keystroke.
@@ -507,6 +536,11 @@ impl ConsoleTab {
             })
             .ok();
         }));
+    }
+
+    /// Close the editor's completion / code-action popups (before a dialog).
+    pub fn dismiss_overlays(&self, cx: &mut App) {
+        self.editor.update(cx, |e, cx| e.dismiss_lsp_overlays(cx));
     }
 
     /// The selection, or the statement under the cursor.
@@ -589,6 +623,7 @@ impl ConsoleTab {
                 sql,
                 offset: None,
                 cleanup,
+                bind: Vec::new(),
             };
             let plan: Vec<Planned> = script
                 .setup
@@ -611,6 +646,7 @@ impl ConsoleTab {
                 offset: None,
                 kind,
                 cleanup: false,
+                bind: Vec::new(),
             }],
             window,
             cx,
@@ -634,6 +670,7 @@ impl ConsoleTab {
             offset: None,
             kind,
             cleanup: false,
+            bind: Vec::new(),
         }];
         self.execute_now(plan, false, window, cx);
     }
@@ -695,6 +732,7 @@ impl ConsoleTab {
                 offset: Some(s.range.start),
                 kind: analysis.kind,
                 cleanup: false,
+                bind: Vec::new(),
             });
         }
         if production && writes > 0 && warnings.is_empty() {
@@ -737,6 +775,10 @@ impl ConsoleTab {
         if self.running.is_some() || plan.is_empty() {
             return;
         }
+        let names = param_names(&plan, self.dialect());
+        if !names.is_empty() {
+            return self.ask_params(plan, names, window, cx);
+        }
         let pending = self.results.read(cx).pending_count(cx);
         if pending == 0 {
             return self.execute_now(plan, true, window, cx);
@@ -761,6 +803,85 @@ impl ConsoleTab {
                     true
                 })
         });
+    }
+
+    /// Ask for the values of the query parameters, then run with them bound.
+    fn ask_params(
+        &mut self,
+        plan: Vec<Planned>,
+        names: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlays(cx);
+        let inputs: Vec<(String, Entity<InputState>)> = names
+            .into_iter()
+            .map(|name| {
+                let last = self.param_values.get(&name).cloned().unwrap_or_default();
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("value  (NULL for null)")
+                        .default_value(last)
+                });
+                (name, input)
+            })
+            .collect();
+        let this = cx.entity().downgrade();
+        let dialect = self.dialect();
+        let run = {
+            let inputs = inputs.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let values: HashMap<String, String> = inputs
+                    .iter()
+                    .map(|(n, i)| (n.clone(), i.read(cx).value().to_string()))
+                    .collect();
+                let bound = bind_plan(plan.clone(), &values, dialect);
+                window.close_dialog(cx);
+                this.update(cx, |c, cx| {
+                    c.param_values.extend(values);
+                    c.execute(bound, window, cx);
+                })
+                .ok();
+            }
+        };
+        let first = inputs.first().map(|(_, i)| i.clone());
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let run = run.clone();
+            dialog
+                .title("Query parameters")
+                .w(px(460.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(inputs.iter().map(|(name, input)| {
+                            h_flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .text_sm()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(name.clone()),
+                                )
+                                .child(div().flex_1().child(Input::new(input).small()))
+                        })),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("run-with-params")
+                            .small()
+                            .primary()
+                            .label("Run")
+                            .on_click(move |_, window, cx| run(window, cx)),
+                    ),
+                )
+        });
+        // Focus once: the dialog builder runs on every render.
+        if let Some(first) = first {
+            window.defer(cx, move |window, cx| {
+                first.update(cx, |i, cx| i.focus(window, cx));
+            });
+        }
     }
 
     /// Run `plan`; `clear` replaces the previous results first.
@@ -1136,7 +1257,7 @@ async fn run_plan(
             }
 
             let started = Instant::now();
-            let outcome = execute_one(&this, &session, &planned.sql, cx).await;
+            let outcome = execute_bound(&this, &session, &planned.sql, &planned.bind, cx).await;
             let entry = HistoryEntry {
                 at: HistoryEntry::now_ms(),
                 connection_id: source.id.clone(),
@@ -1217,11 +1338,31 @@ async fn execute_one(
     sql: &str,
     cx: &mut AsyncWindowContext,
 ) -> Result<Option<(Option<u64>, Duration)>, Error> {
+    execute_bound(this, session, sql, &[], cx).await
+}
+
+/// [`execute_one`] with bind parameters (sent as real parameters, never
+/// spliced into the text).
+async fn execute_bound(
+    this: &WeakEntity<ConsoleTab>,
+    session: &Arc<dyn Connection>,
+    sql: &str,
+    bind: &[Value],
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<(Option<u64>, Duration)>, Error> {
     this.update(cx, |t, cx| t.results.update(cx, |r, cx| r.begin(sql, cx)))
         .map_err(|_| Error::Cancelled)?;
     let conn = session.clone();
     let owned = sql.to_owned();
-    let mut stream = runtime::run(async move { conn.execute(&owned, BATCH_SIZE).await }).await?;
+    let bind = bind.to_vec();
+    let mut stream = runtime::run(async move {
+        if bind.is_empty() {
+            conn.execute(&owned, BATCH_SIZE).await
+        } else {
+            conn.execute_with_params(&owned, &bind, BATCH_SIZE).await
+        }
+    })
+    .await?;
     let mut done = None;
     while let Some(event) = stream.next().await {
         let event = event?;
@@ -1238,6 +1379,55 @@ async fn execute_one(
         .map_err(|_| Error::Cancelled)?;
     }
     Ok(done)
+}
+
+/// Distinct parameter names of the statements still to bind, in order.
+fn param_names(plan: &[Planned], dialect: Dialect) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for p in plan.iter().filter(|p| p.bind.is_empty() && !p.cleanup) {
+        for param in tabula_sql::extract_params(&p.sql, dialect) {
+            if !names.contains(&param.name) {
+                names.push(param.name);
+            }
+        }
+    }
+    names
+}
+
+/// Rewrite each statement to the driver's placeholders and attach values.
+fn bind_plan(
+    plan: Vec<Planned>,
+    values: &HashMap<String, String>,
+    dialect: Dialect,
+) -> Vec<Planned> {
+    plan.into_iter()
+        .map(|mut p| {
+            if p.bind.is_empty() && !tabula_sql::extract_params(&p.sql, dialect).is_empty() {
+                let (sql, names) = tabula_sql::rewrite_params_for_dialect(&p.sql, dialect);
+                p.bind = names
+                    .iter()
+                    .map(|n| param_value(values.get(n).map(String::as_str).unwrap_or("")))
+                    .collect();
+                p.sql = sql;
+            }
+            p
+        })
+        .collect()
+}
+
+/// A typed parameter value: `NULL`, canonical integers and decimals as
+/// numbers, anything else as text (the server converts it).
+fn param_value(text: &str) -> Value {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("null") {
+        return Value::Null;
+    }
+    if let Ok(i) = t.parse::<i64>()
+        && i.to_string() == t
+    {
+        return Value::Int(i);
+    }
+    Value::Text(text.to_owned())
 }
 
 fn one_line(sql: &str, max: usize) -> String {
@@ -1369,5 +1559,60 @@ async fn run_edits(
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Planned, Value, bind_plan, param_names, param_value};
+    use std::collections::HashMap;
+    use tabula_sql::{Dialect, StatementKind};
+
+    fn planned(sql: &str) -> Planned {
+        Planned {
+            sql: sql.into(),
+            offset: None,
+            kind: StatementKind::Query,
+            cleanup: false,
+            bind: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn binds_named_parameters_per_dialect() {
+        let plan = vec![planned(
+            "SELECT * FROM t WHERE a = :id AND b = :name OR c = :id",
+        )];
+        assert_eq!(param_names(&plan, Dialect::Postgres), ["id", "name"]);
+        let values: HashMap<String, String> =
+            [("id".into(), "7".into()), ("name".into(), "O'Neil".into())].into();
+        let pg = bind_plan(plan.clone(), &values, Dialect::Postgres);
+        assert_eq!(
+            pg[0].sql,
+            "SELECT * FROM t WHERE a = $1 AND b = $2 OR c = $3"
+        );
+        assert_eq!(
+            pg[0].bind,
+            [Value::Int(7), Value::Text("O'Neil".into()), Value::Int(7)]
+        );
+        let my = bind_plan(plan, &values, Dialect::MySql);
+        assert_eq!(my[0].sql, "SELECT * FROM t WHERE a = ? AND b = ? OR c = ?");
+        // Bound statements are not asked again.
+        assert!(param_names(&my, Dialect::MySql).is_empty());
+    }
+
+    #[test]
+    fn typed_values() {
+        assert_eq!(param_value("NULL"), Value::Null);
+        assert_eq!(param_value("-12"), Value::Int(-12));
+        assert_eq!(param_value("007"), Value::Text("007".into()));
+        assert_eq!(param_value("1.5"), Value::Text("1.5".into()));
+        assert_eq!(param_value(""), Value::Text(String::new()));
+    }
+
+    #[test]
+    fn casts_and_strings_are_not_parameters() {
+        let plan = vec![planned("SELECT a::text, ':x' FROM t")];
+        assert!(param_names(&plan, Dialect::Postgres).is_empty());
     }
 }

@@ -53,6 +53,7 @@ fn names(diff: &SchemaDiff) -> Vec<String> {
             SchemaChange::AddTable { name, .. } => format!("add {name}"),
             SchemaChange::DropTable { name, .. } => format!("drop {name}"),
             SchemaChange::AlterTable { name, .. } => format!("alter {name}"),
+            SchemaChange::Object { kind, name, .. } => format!("{} {name}", kind.label()),
         })
         .collect()
 }

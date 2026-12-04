@@ -22,8 +22,8 @@ use crate::connections::{self, Connections, Source, environment_color};
 /// A choice in one of the form's dropdowns.
 #[derive(Clone)]
 pub struct Choice<T: Clone + PartialEq + 'static> {
-    value: T,
-    title: SharedString,
+    pub(crate) value: T,
+    pub(crate) title: SharedString,
 }
 
 impl<T: Clone + PartialEq + 'static> Choice<T> {

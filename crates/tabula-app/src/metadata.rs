@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::*;
-use tabula_core::{Connection, DriverKind, TableKind};
+use tabula_core::{Connection, DriverKind, ForeignKeyInfo, TableKind};
+use tabula_meta::SchemaObjects;
 use tabula_sql::{Catalog, ColumnMeta, Dialect, SchemaMeta, TableMeta};
 
 use crate::runtime;
@@ -22,8 +23,24 @@ pub struct Metadata {
     catalog: Arc<Catalog>,
     loading: HashSet<String>,
     errors: HashMap<String, String>,
+    /// Foreign keys of each loaded schema (one row per column pair).
+    foreign_keys: HashMap<String, Vec<ForeignKeyInfo>>,
+    /// Introspected objects (tables with keys, views, routines, …) per
+    /// schema, loaded on demand by [`Metadata::ensure_objects`].
+    objects: HashMap<String, ObjectsState>,
+    /// Bumped per introspection request, so a superseded one is dropped.
+    objects_request: u64,
     /// Loading the schema list itself, or why it failed.
     pub status: MetaStatus,
+}
+
+/// Introspection state of one schema.
+#[derive(Debug, Clone)]
+pub enum ObjectsState {
+    /// Being introspected (by request number).
+    Loading(u64),
+    Ready(Arc<SchemaObjects>),
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +60,9 @@ impl Metadata {
             catalog: Arc::default(),
             loading: HashSet::new(),
             errors: HashMap::new(),
+            foreign_keys: HashMap::new(),
+            objects: HashMap::new(),
+            objects_request: 0,
             status: MetaStatus::Disconnected,
         }
     }
@@ -62,6 +82,46 @@ impl Metadata {
 
     pub fn error(&self, schema: &str) -> Option<&str> {
         self.errors.get(schema).map(String::as_str)
+    }
+
+    /// Foreign keys whose source or target is `schema.table`, grouped by
+    /// constraint: `(outgoing, incoming)`.
+    pub fn table_foreign_keys(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> (Vec<Vec<ForeignKeyInfo>>, Vec<Vec<ForeignKeyInfo>>) {
+        let mut outgoing: BTreeMap<(String, String), Vec<ForeignKeyInfo>> = BTreeMap::new();
+        let mut incoming: BTreeMap<(String, String), Vec<ForeignKeyInfo>> = BTreeMap::new();
+        for fks in self.foreign_keys.values() {
+            for fk in fks {
+                let key = (fk.source_table.clone(), fk.constraint_name.clone());
+                let from_here = self
+                    .foreign_keys
+                    .get(schema)
+                    .is_some_and(|v| std::ptr::eq(v, fks))
+                    && fk.source_table == table;
+                if from_here {
+                    outgoing.entry(key.clone()).or_default().push(fk.clone());
+                }
+                if fk.target_schema == schema && fk.target_table == table {
+                    incoming.entry(key).or_default().push(fk.clone());
+                }
+            }
+        }
+        (
+            outgoing.into_values().collect(),
+            incoming.into_values().collect(),
+        )
+    }
+
+    /// Schema of the foreign keys in [`Self::table_foreign_keys`]' incoming
+    /// list (the schema whose list holds them).
+    pub fn foreign_key_schema(&self, fk: &ForeignKeyInfo) -> Option<&str> {
+        self.foreign_keys
+            .iter()
+            .find(|(_, v)| v.contains(fk))
+            .map(|(s, _)| s.as_str())
     }
 
     pub fn connection(&self) -> Option<Arc<dyn Connection>> {
@@ -103,6 +163,8 @@ impl Metadata {
         self.catalog = Arc::default();
         self.loading.clear();
         self.errors.clear();
+        self.foreign_keys.clear();
+        self.objects.clear();
         let Some(conn) = self.conn.clone() else {
             self.status = MetaStatus::Disconnected;
             cx.notify();
@@ -175,7 +237,14 @@ impl Metadata {
                         Vec::new()
                     }
                 };
-                Ok((tables, columns))
+                let fks = match conn.list_foreign_keys(&name).await {
+                    Ok(fks) => fks,
+                    Err(e) => {
+                        tracing::warn!("cannot list foreign keys of {name}: {e}");
+                        Vec::new()
+                    }
+                };
+                Ok((tables, columns, fks))
             })
             .await;
             this.update(cx, |this, cx| {
@@ -184,7 +253,8 @@ impl Metadata {
                 }
                 this.loading.remove(&schema);
                 match result {
-                    Ok((tables, columns)) => {
+                    Ok((tables, columns, fks)) => {
+                        this.foreign_keys.insert(schema.clone(), fks);
                         let mut by_table: BTreeMap<String, Vec<ColumnMeta>> = BTreeMap::new();
                         for c in columns {
                             by_table.entry(c.table).or_default().push(ColumnMeta {
@@ -219,6 +289,70 @@ impl Metadata {
             .ok();
         })
         .detach();
+    }
+}
+
+impl Metadata {
+    /// The introspected objects of `schema`, if requested.
+    pub fn objects(&self, schema: &str) -> Option<&ObjectsState> {
+        self.objects.get(schema)
+    }
+
+    /// Introspect `schema` (tables with keys and indexes, views, routines,
+    /// sequences, triggers) unless it is cached, loading or failed.
+    pub fn ensure_objects(&mut self, schema: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self.conn.clone() else {
+            return;
+        };
+        if self.objects.contains_key(schema) {
+            return;
+        }
+        self.objects_request += 1;
+        let request = self.objects_request;
+        self.objects
+            .insert(schema.to_owned(), ObjectsState::Loading(request));
+        cx.notify();
+        let generation = self.generation;
+        let schema = schema.to_owned();
+        cx.spawn(async move |this, cx| {
+            let name = schema.clone();
+            let result = runtime::run(async move {
+                tabula_introspect::introspect_schema(conn.as_ref(), &name).await
+            })
+            .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation
+                    || !matches!(this.objects.get(&schema), Some(ObjectsState::Loading(r)) if *r == request)
+                {
+                    return;
+                }
+                let state = match result {
+                    Ok(objects) => ObjectsState::Ready(Arc::new(objects)),
+                    Err(e) => ObjectsState::Failed(e.to_string()),
+                };
+                this.objects.insert(schema, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reload one schema (its tables and columns, and its objects if they
+    /// were introspected), after DDL changed it.
+    pub fn refresh_schema(&mut self, schema: &str, cx: &mut Context<Self>) {
+        let had_objects = self.objects.remove(schema).is_some();
+        self.errors.remove(schema);
+        let catalog = Arc::make_mut(&mut self.catalog);
+        if let Some(s) = catalog.schemas.iter_mut().find(|s| s.name == schema) {
+            s.tables = None;
+        }
+        self.loading.remove(schema);
+        self.ensure_schema(schema, cx);
+        if had_objects {
+            self.ensure_objects(schema, cx);
+        }
+        cx.notify();
     }
 }
 

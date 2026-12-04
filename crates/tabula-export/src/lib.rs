@@ -60,6 +60,10 @@
 use std::fmt;
 use std::io::{self, Write};
 
+mod stream;
+
+pub use stream::{StreamWriter, XLSX_MAX_ROWS};
+
 use tabula_core::{Column, Row, Value};
 use tabula_sql::Dialect;
 
@@ -79,6 +83,8 @@ pub enum Format {
     /// `INSERT` that updates existing rows on a key conflict; needs
     /// [`Options::key_columns`].
     SqlUpsert,
+    /// Excel workbook (binary: files only, not the clipboard).
+    Xlsx,
 }
 
 impl Format {
@@ -93,6 +99,24 @@ impl Format {
         Format::Xml,
         Format::Html,
     ];
+
+    /// Everything a file can be exported as without extra options.
+    pub const FILES: [Format; 9] = [
+        Format::Csv,
+        Format::Tsv,
+        Format::Xlsx,
+        Format::Json,
+        Format::JsonLines,
+        Format::SqlInsert,
+        Format::Markdown,
+        Format::Xml,
+        Format::Html,
+    ];
+
+    /// Binary formats cannot go to the clipboard.
+    pub fn is_binary(self) -> bool {
+        self == Format::Xlsx
+    }
 
     /// Formats that need [`Options::key_columns`].
     pub const KEYED: [Format; 2] = [Format::SqlUpdate, Format::SqlUpsert];
@@ -112,6 +136,7 @@ impl Format {
             Format::Markdown => "md",
             Format::Xml => "xml",
             Format::Html => "html",
+            Format::Xlsx => "xlsx",
         }
     }
 }
@@ -129,6 +154,7 @@ impl fmt::Display for Format {
             Format::Html => "HTML",
             Format::SqlUpdate => "SQL UPDATE",
             Format::SqlUpsert => "SQL upsert",
+            Format::Xlsx => "Excel",
         })
     }
 }
@@ -146,6 +172,13 @@ pub struct Options {
     /// Columns identifying a row (the primary key), for SQL UPDATE and
     /// upsert. Names must match result column names exactly.
     pub key_columns: Vec<String>,
+    /// Field separator of [`Format::Csv`] (`,` by default; `;` and `|` are
+    /// common). TSV always uses a tab.
+    pub delimiter: u8,
+    /// How NULL is written in CSV / TSV (empty by default: an empty
+    /// unquoted field). In CSV a text value equal to it is quoted so the two
+    /// stay distinct.
+    pub null_text: String,
 }
 
 impl Default for Options {
@@ -156,6 +189,8 @@ impl Default for Options {
             header: true,
             rows_per_insert: 100,
             key_columns: Vec::new(),
+            delimiter: b',',
+            null_text: String::new(),
         }
     }
 }
@@ -169,8 +204,12 @@ pub fn write<'a, W: Write>(
     options: &Options,
 ) -> io::Result<u64> {
     match format {
-        Format::Csv => write_delimited(out, columns, rows, options, b',', csv_field),
-        Format::Tsv => write_delimited(out, columns, rows, options, b'\t', tsv_field),
+        Format::Csv | Format::Tsv => {
+            if options.header {
+                write_delimited_header(out, format, columns, options)?;
+            }
+            write_delimited_rows(out, format, rows, options)
+        }
         Format::Json => write_json(out, columns, rows),
         Format::JsonLines => write_jsonl(out, columns, rows),
         Format::SqlInsert => write_inserts(out, columns, rows, options),
@@ -179,6 +218,7 @@ pub fn write<'a, W: Write>(
         Format::Html => write_html(out, columns, rows),
         Format::SqlUpdate => write_updates(out, columns, rows, options),
         Format::SqlUpsert => write_upserts(out, columns, rows, options),
+        Format::Xlsx => write_xlsx(out, columns, rows, options),
     }
 }
 
@@ -204,53 +244,186 @@ pub fn try_to_string<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     options: &Options,
 ) -> io::Result<String> {
+    if format.is_binary() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{format} is a binary format; export it to a file"),
+        ));
+    }
     let mut buf = Vec::new();
     write(&mut buf, format, columns, rows, options)?;
     Ok(String::from_utf8(buf).expect("formats produce UTF-8"))
 }
 
-// ----- CSV / TSV ------------------------------------------------------------
+// ----- Excel ----------------------------------------------------------------
 
-fn write_delimited<'a, W: Write>(
+/// Excel keeps at most this many characters in a cell.
+const XLSX_MAX_CELL: usize = 32_767;
+/// Integers beyond this lose precision as Excel numbers: written as text.
+const XLSX_MAX_EXACT_INT: i64 = 1 << 53;
+
+fn write_xlsx<'a, W: Write>(
     out: &mut W,
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
     options: &Options,
-    sep: u8,
-    field: fn(&str) -> std::borrow::Cow<'_, str>,
 ) -> io::Result<u64> {
-    let line_end: &[u8] = if sep == b',' { b"\r\n" } else { b"\n" };
+    use rust_xlsxwriter::{Format as CellFormat, Workbook};
+    let err = |e: rust_xlsxwriter::XlsxError| io::Error::other(e.to_string());
+    let mut book = Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet.set_name("Result").map_err(err)?;
+    let bold = CellFormat::new().set_bold();
+    let mut row_ix: u32 = 0;
     if options.header {
-        for (i, c) in columns.iter().enumerate() {
-            if i > 0 {
-                out.write_all(&[sep])?;
-            }
-            out.write_all(field(&c.name).as_bytes())?;
+        for (c, col) in columns.iter().enumerate() {
+            sheet
+                .write_string_with_format(0, c as u16, &col.name, &bold)
+                .map_err(err)?;
         }
-        out.write_all(line_end)?;
+        sheet.set_freeze_panes(1, 0).map_err(err)?;
+        row_ix = 1;
     }
+    let mut count = 0;
+    for row in rows {
+        xlsx_row(sheet, row_ix, row).map_err(err)?;
+        row_ix += 1;
+        count += 1;
+    }
+    let bytes = book.save_to_buffer().map_err(err)?;
+    out.write_all(&bytes)?;
+    Ok(count)
+}
+
+/// Write the cells of one row (typed: numbers, booleans, text).
+fn xlsx_row(
+    sheet: &mut rust_xlsxwriter::Worksheet,
+    row_ix: u32,
+    row: &Row,
+) -> Result<(), rust_xlsxwriter::XlsxError> {
+    let text = |s: &str| -> String {
+        match s.char_indices().nth(XLSX_MAX_CELL) {
+            Some((i, _)) => s[..i].to_owned(),
+            None => s.to_owned(),
+        }
+    };
+    for (c, v) in row.iter().enumerate() {
+        let c = c as u16;
+        match v {
+            Value::Null => {}
+            Value::Bool(b) => {
+                sheet.write_boolean(row_ix, c, *b)?;
+            }
+            Value::Int(i) if i.abs() <= XLSX_MAX_EXACT_INT => {
+                sheet.write_number(row_ix, c, *i as f64)?;
+            }
+            Value::Float(f) if f.is_finite() => {
+                sheet.write_number(row_ix, c, *f)?;
+            }
+            Value::Decimal(d) => match d.parse::<f64>() {
+                // Only when the number survives the round trip exactly.
+                Ok(f) if f.is_finite() && d.len() <= 15 => {
+                    sheet.write_number(row_ix, c, f)?;
+                }
+                _ => {
+                    sheet.write_string(row_ix, c, text(d))?;
+                }
+            },
+            Value::Bytes(b) => {
+                sheet.write_string(row_ix, c, text(&hex(b)))?;
+            }
+            other => {
+                sheet.write_string(row_ix, c, text(&other.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ----- CSV / TSV ------------------------------------------------------------
+
+fn delimiter(format: Format, options: &Options) -> u8 {
+    match format {
+        Format::Tsv => b'\t',
+        _ => options.delimiter,
+    }
+}
+
+fn line_end(format: Format) -> &'static [u8] {
+    if format == Format::Csv {
+        b"\r\n"
+    } else {
+        b"\n"
+    }
+}
+
+fn write_delimited_header<W: Write + ?Sized>(
+    out: &mut W,
+    format: Format,
+    columns: &[Column],
+    options: &Options,
+) -> io::Result<()> {
+    let sep = delimiter(format, options);
+    for (i, c) in columns.iter().enumerate() {
+        if i > 0 {
+            out.write_all(&[sep])?;
+        }
+        out.write_all(delimited_field(format, sep, &options.null_text, &c.name).as_bytes())?;
+    }
+    out.write_all(line_end(format))
+}
+
+fn write_delimited_rows<'a, W: Write + ?Sized>(
+    out: &mut W,
+    format: Format,
+    rows: impl IntoIterator<Item = &'a Row>,
+    options: &Options,
+) -> io::Result<u64> {
+    let sep = delimiter(format, options);
+    let csv = format == Format::Csv;
     let mut n = 0;
     for row in rows {
         for (i, v) in row.iter().enumerate() {
             if i > 0 {
                 out.write_all(&[sep])?;
             }
-            // NULL is an empty field; an empty string is quoted in CSV to tell them apart.
+            // NULL is the NULL text (empty by default); an empty string is
+            // quoted in CSV to tell them apart.
             match v {
-                Value::Null => {}
-                Value::Text(s) if s.is_empty() && sep == b',' => out.write_all(b"\"\"")?,
-                v => out.write_all(field(&plain_text(v)).as_bytes())?,
+                Value::Null => out.write_all(options.null_text.as_bytes())?,
+                Value::Text(s) if s.is_empty() && csv => out.write_all(b"\"\"")?,
+                v => out.write_all(
+                    delimited_field(format, sep, &options.null_text, &plain_text(v)).as_bytes(),
+                )?,
             }
         }
-        out.write_all(line_end)?;
+        out.write_all(line_end(format))?;
         n += 1;
     }
     Ok(n)
 }
 
-/// RFC 4180: quote fields containing separators, quotes or line breaks.
-fn csv_field(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains([',', '"', '\n', '\r']) || s.starts_with(' ') || s.ends_with(' ') {
+fn delimited_field<'s>(
+    format: Format,
+    sep: u8,
+    null_text: &str,
+    s: &'s str,
+) -> std::borrow::Cow<'s, str> {
+    if format == Format::Csv {
+        csv_field(s, sep as char, null_text)
+    } else {
+        tsv_field(s)
+    }
+}
+
+/// RFC 4180: quote fields containing separators, quotes or line breaks (and
+/// a value spelled like a non-empty NULL text).
+fn csv_field<'s>(s: &'s str, sep: char, null_text: &str) -> std::borrow::Cow<'s, str> {
+    if s.contains([sep, '"', '\n', '\r'])
+        || s.starts_with(' ')
+        || s.ends_with(' ')
+        || (!null_text.is_empty() && s == null_text)
+    {
         format!("\"{}\"", s.replace('"', "\"\"")).into()
     } else {
         s.into()
@@ -291,27 +464,41 @@ fn write_json<'a, W: Write>(
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
 ) -> io::Result<u64> {
-    let keys: Vec<String> = columns
-        .iter()
-        .map(|c| serde_json::to_string(&c.name).expect("strings serialize"))
-        .collect();
+    let keys = json_keys(columns);
     out.write_all(b"[")?;
     let mut n = 0;
     for row in rows {
-        out.write_all(if n == 0 { b"\n  {" } else { b",\n  {" })?;
-        for (i, v) in row.iter().enumerate() {
-            if i > 0 {
-                out.write_all(b", ")?;
-            }
-            out.write_all(keys[i].as_bytes())?;
-            out.write_all(b": ")?;
-            out.write_all(json_value(v).as_bytes())?;
-        }
-        out.write_all(b"}")?;
+        write_json_row(out, &keys, row, n == 0)?;
         n += 1;
     }
     out.write_all(if n == 0 { b"]\n" } else { b"\n]\n" })?;
     Ok(n)
+}
+
+fn json_keys(columns: &[Column]) -> Vec<String> {
+    columns
+        .iter()
+        .map(|c| serde_json::to_string(&c.name).expect("strings serialize"))
+        .collect()
+}
+
+/// One object of a JSON array (after `[` or the previous object).
+fn write_json_row<W: Write + ?Sized>(
+    out: &mut W,
+    keys: &[String],
+    row: &Row,
+    first: bool,
+) -> io::Result<()> {
+    out.write_all(if first { b"\n  {" } else { b",\n  {" })?;
+    for (i, v) in row.iter().enumerate().take(keys.len()) {
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
+        out.write_all(keys[i].as_bytes())?;
+        out.write_all(b": ")?;
+        out.write_all(json_value(v).as_bytes())?;
+    }
+    out.write_all(b"}")
 }
 
 fn json_value(v: &Value) -> String {
@@ -558,8 +745,21 @@ fn write_markdown<'a, W: Write>(
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
 ) -> io::Result<u64> {
-    let cell = |s: &str| s.replace('|', "\\|").replace(['\n', '\r'], " ");
-    let header: Vec<String> = columns.iter().map(|c| cell(&c.name)).collect();
+    write_markdown_header(out, columns)?;
+    let mut n = 0;
+    for row in rows {
+        write_markdown_row(out, row)?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn markdown_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+}
+
+fn write_markdown_header<W: Write + ?Sized>(out: &mut W, columns: &[Column]) -> io::Result<()> {
+    let header: Vec<String> = columns.iter().map(|c| markdown_cell(&c.name)).collect();
     writeln!(out, "| {} |", header.join(" | "))?;
     writeln!(
         out,
@@ -569,20 +769,18 @@ fn write_markdown<'a, W: Write>(
             .map(|_| " --- ")
             .collect::<Vec<_>>()
             .join("|")
-    )?;
-    let mut n = 0;
-    for row in rows {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|v| match v {
-                Value::Null => "NULL".into(),
-                v => cell(&plain_text(v)),
-            })
-            .collect();
-        writeln!(out, "| {} |", cells.join(" | "))?;
-        n += 1;
-    }
-    Ok(n)
+    )
+}
+
+fn write_markdown_row<W: Write + ?Sized>(out: &mut W, row: &Row) -> io::Result<()> {
+    let cells: Vec<String> = row
+        .iter()
+        .map(|v| match v {
+            Value::Null => "NULL".into(),
+            v => markdown_cell(&plain_text(v)),
+        })
+        .collect();
+    writeln!(out, "| {} |", cells.join(" | "))
 }
 
 fn write_jsonl<'a>(
@@ -714,29 +912,51 @@ fn write_xml<'a>(
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
 ) -> io::Result<u64> {
-    // Opening tags without the closing `>`, e.g. `<count__ name="count(*)"`.
-    let mut open = Vec::with_capacity(columns.len());
-    let mut names = Vec::with_capacity(columns.len());
-    for col in columns {
-        let element = xml_element_name(&col.name);
-        let mut tag = Vec::new();
-        write!(tag, "<{element}")?;
-        if element != col.name {
-            tag.extend_from_slice(b" name=\"");
-            escape_xml_attr(&mut tag, &col.name)?;
-            tag.push(b'"');
-        }
-        open.push(tag);
-        names.push(element);
-    }
-
-    out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n")?;
+    let tags = XmlTags::new(columns)?;
+    out.write_all(XML_HEAD)?;
     let mut count = 0u64;
     for row in rows {
+        tags.write_row(out, row)?;
+        count += 1;
+    }
+    out.write_all(XML_TAIL)?;
+    Ok(count)
+}
+
+const XML_HEAD: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n";
+const XML_TAIL: &[u8] = b"</rows>\n";
+
+/// Element names of the columns.
+struct XmlTags {
+    /// Opening tags without the closing `>`, e.g. `<count__ name="count(*)"`.
+    open: Vec<Vec<u8>>,
+    names: Vec<String>,
+}
+
+impl XmlTags {
+    fn new(columns: &[Column]) -> io::Result<Self> {
+        let mut open = Vec::with_capacity(columns.len());
+        let mut names = Vec::with_capacity(columns.len());
+        for col in columns {
+            let element = xml_element_name(&col.name);
+            let mut tag = Vec::new();
+            write!(tag, "<{element}")?;
+            if element != col.name {
+                tag.extend_from_slice(b" name=\"");
+                escape_xml_attr(&mut tag, &col.name)?;
+                tag.push(b'"');
+            }
+            open.push(tag);
+            names.push(element);
+        }
+        Ok(Self { open, names })
+    }
+
+    fn write_row(&self, out: &mut dyn Write, row: &Row) -> io::Result<()> {
         out.write_all(b"  <row>\n")?;
-        for (i, v) in row.iter().enumerate().take(columns.len()) {
+        for (i, v) in row.iter().enumerate().take(self.names.len()) {
             out.write_all(b"    ")?;
-            out.write_all(&open[i])?;
+            out.write_all(&self.open[i])?;
             match v {
                 Value::Null => {
                     out.write_all(b" null=\"true\"/>\n")?;
@@ -757,13 +977,10 @@ fn write_xml<'a>(
                     }
                 }
             }
-            writeln!(out, "</{}>", names[i])?;
+            writeln!(out, "</{}>", self.names[i])?;
         }
-        out.write_all(b"  </row>\n")?;
-        count += 1;
+        out.write_all(b"  </row>\n")
     }
-    out.write_all(b"</rows>\n")?;
-    Ok(count)
 }
 
 // ----- HTML -----------------------------------------------------------------
@@ -787,30 +1004,40 @@ fn write_html<'a>(
     columns: &[Column],
     rows: impl IntoIterator<Item = &'a Row>,
 ) -> io::Result<u64> {
+    write_html_head(out, columns)?;
+    let mut count = 0u64;
+    for row in rows {
+        write_html_row(out, row)?;
+        count += 1;
+    }
+    out.write_all(HTML_TAIL)?;
+    Ok(count)
+}
+
+const HTML_TAIL: &[u8] = b"  </tbody>\n</table>\n";
+
+fn write_html_head(out: &mut dyn Write, columns: &[Column]) -> io::Result<()> {
     out.write_all(b"<table>\n  <thead><tr>")?;
     for col in columns {
         out.write_all(b"<th>")?;
         escape_html(out, &col.name)?;
         out.write_all(b"</th>")?;
     }
-    out.write_all(b"</tr></thead>\n  <tbody>\n")?;
-    let mut count = 0u64;
-    for row in rows {
-        out.write_all(b"    <tr>")?;
-        for v in row {
-            if v.is_null() {
-                out.write_all(b"<td class=\"null\">NULL</td>")?;
-                continue;
-            }
-            out.write_all(b"<td>")?;
-            escape_html(out, &plain_text(v))?;
-            out.write_all(b"</td>")?;
+    out.write_all(b"</tr></thead>\n  <tbody>\n")
+}
+
+fn write_html_row(out: &mut dyn Write, row: &Row) -> io::Result<()> {
+    out.write_all(b"    <tr>")?;
+    for v in row {
+        if v.is_null() {
+            out.write_all(b"<td class=\"null\">NULL</td>")?;
+            continue;
         }
-        out.write_all(b"</tr>\n")?;
-        count += 1;
+        out.write_all(b"<td>")?;
+        escape_html(out, &plain_text(v))?;
+        out.write_all(b"</td>")?;
     }
-    out.write_all(b"  </tbody>\n</table>\n")?;
-    Ok(count)
+    out.write_all(b"</tr>\n")
 }
 
 #[cfg(test)]
@@ -825,6 +1052,42 @@ mod tests {
                 type_name: String::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn xlsx_keeps_types_and_refuses_clipboard() {
+        use std::io::Read as _;
+        let columns = cols(&["id", "name", "big", "price", "flag", "none"]);
+        let rows = vec![vec![
+            Value::Int(42),
+            Value::Text("Ngọc <&>".into()),
+            Value::Int(9_007_199_254_740_993),
+            Value::Decimal("12.50".into()),
+            Value::Bool(true),
+            Value::Null,
+        ]];
+        let mut buf = Vec::new();
+        let n = write(&mut buf, Format::Xlsx, &columns, &rows, &Options::default()).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(&buf[..2], b"PK");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(buf)).unwrap();
+        let mut sheet = String::new();
+        zip.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sheet)
+            .unwrap();
+        assert!(sheet.contains("<v>42</v>"), "{sheet}");
+        assert!(sheet.contains("<v>12.5</v>"), "{sheet}");
+        assert!(sheet.contains(r#"t="b"><v>1</v>"#), "{sheet}");
+        let mut strings = String::new();
+        zip.by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .read_to_string(&mut strings)
+            .unwrap();
+        assert!(strings.contains("Ngọc &lt;&amp;&gt;"), "{strings}");
+        // Too big for an exact Excel number: kept as text.
+        assert!(strings.contains("9007199254740993"), "{strings}");
+        assert!(try_to_string(Format::Xlsx, &columns, &rows, &Options::default()).is_err());
     }
 
     fn sample() -> (Vec<Column>, Vec<Row>) {

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -24,6 +25,7 @@ use tabula_config::{SavedConsole, SavedConsoles};
 use tabula_core::{Connection, ConnectionConfig};
 
 use crate::ai::{AiMode, AiPanel};
+use crate::bookmarks::BookmarksPanel;
 use crate::connection_manager::{Choice, ConnectionManager, ManagerEvent};
 use crate::connections::{self, Connections, Source, environment_color};
 use crate::console::{ConsoleEvent, ConsoleTab};
@@ -36,8 +38,8 @@ use crate::server_monitor::ServerMonitorPanel;
 use crate::settings::{self, SettingsEvent, SettingsPanel, settings};
 use crate::tools::{ToolContext, ToolEvent, ToolTab};
 use crate::{
-    AskAi, CancelQuery, CloseConsole, ExplainQuery, FormatSql, NewConsole, OpenSettings,
-    RenameSymbol, RunScript, RunStatement, ShowHistory,
+    AddBookmark, AskAi, CancelQuery, CloseConsole, ExplainAnalyze, ExplainQuery, FormatSql,
+    NewConsole, OpenSettings, RenameSymbol, RunScript, RunStatement, ShowHistory,
 };
 
 /// The window size is saved this long after the last resize.
@@ -97,6 +99,8 @@ pub struct Workspace {
     active: usize,
     /// Open tool tabs (shown after the consoles).
     tools: Vec<ToolTab>,
+    /// The open Bookmarks tab, refreshed when a bookmark is added.
+    bookmarks_panel: Option<WeakEntity<BookmarksPanel>>,
     /// The tool tab shown instead of the active console.
     active_tool: Option<usize>,
     next_console_number: usize,
@@ -158,6 +162,9 @@ impl Workspace {
                                 .update(cx, |c, cx| c.set_database(database, window, cx));
                         }
                         ExplorerEvent::Focus(None) => {}
+                        ExplorerEvent::Object(action) => {
+                            crate::objects::handle(this, action.clone(), window, cx)
+                        }
                     }
                 },
             ),
@@ -214,6 +221,7 @@ impl Workspace {
             consoles: Vec::new(),
             active: 0,
             tools: Vec::new(),
+            bookmarks_panel: None,
             active_tool: None,
             next_console_number: 1,
             source: SourceState::Disconnected,
@@ -266,7 +274,7 @@ impl Workspace {
 
     // ----- consoles -------------------------------------------------------
 
-    fn add_console(
+    pub(crate) fn add_console(
         &mut self,
         title: Option<String>,
         text: &str,
@@ -283,14 +291,37 @@ impl Workspace {
             let source = source.clone();
             console.update(cx, |c, cx| c.set_source(Some(source), cx));
         }
-        self._subscriptions
-            .push(cx.subscribe(&console, |this, _, event: &ConsoleEvent, cx| {
-                let ConsoleEvent::TextChanged = event;
-                this.schedule_autosave(cx);
-            }));
+        self._subscriptions.push(cx.subscribe_in(
+            &console,
+            window,
+            |this, _, event: &ConsoleEvent, window, cx| match event {
+                ConsoleEvent::TextChanged => this.schedule_autosave(cx),
+                ConsoleEvent::OpenQuery {
+                    title,
+                    sql,
+                    database,
+                } => {
+                    this.add_console(Some(title.clone()), "", None, window, cx);
+                    let console = this.active_console().clone();
+                    let (sql, database) = (sql.clone(), database.clone());
+                    console.update(cx, |c, cx| {
+                        c.set_database(database, window, cx);
+                        c.insert_statement(&sql, window, cx);
+                        c.run_sql(sql, window, cx);
+                    });
+                }
+                ConsoleEvent::ExportAll {
+                    sql,
+                    table,
+                    database,
+                } => this.open_export(sql.clone(), database.clone(), table.clone(), window, cx),
+            },
+        ));
         self._subscriptions
             .push(cx.observe(&console, |_, _, cx| cx.notify()));
         self.consoles.push(console);
+        // A new console is shown, even when a tool tab was active.
+        self.active_tool = None;
         self.active = self.consoles.len() - 1;
         self.schedule_autosave(cx);
         cx.notify();
@@ -302,8 +333,19 @@ impl Workspace {
             .update(cx, |c, cx| c.focus_editor(window, cx));
     }
 
-    fn active_console(&self) -> &Entity<ConsoleTab> {
+    pub(crate) fn active_console(&self) -> &Entity<ConsoleTab> {
         &self.consoles[self.active.min(self.consoles.len() - 1)]
+    }
+
+    /// `(title, text)` of every open console, in tab order.
+    pub(crate) fn console_sources(&self, cx: &App) -> Vec<(String, String)> {
+        self.consoles
+            .iter()
+            .map(|c| {
+                let c = c.read(cx);
+                (c.title.to_string(), c.text(cx))
+            })
+            .collect()
     }
 
     fn activate(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -447,6 +489,102 @@ impl Workspace {
     }
 
     /// AI assistant, seeded with the console's current statement.
+    pub fn open_bookmarks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut created = None;
+        self.open_tool("bookmarks", "Bookmarks", window, cx, |window, cx| {
+            let panel = cx.new(|cx| BookmarksPanel::new(window, cx));
+            created = Some(panel.downgrade());
+            panel
+        });
+        if created.is_some() {
+            self.bookmarks_panel = created;
+        }
+    }
+
+    /// Ctrl+D: bookmark the active console's current statement.
+    pub fn add_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let console = self.active_console().clone();
+        console.update(cx, |c, cx| c.dismiss_overlays(cx));
+        let Some(sql) = self.active_console().read(cx).current_statement(cx) else {
+            window.push_notification(Notification::warning("No statement to bookmark."), cx);
+            return;
+        };
+        let suggested: String = sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(40)
+            .collect();
+        let field = |value: String,
+                     placeholder: &'static str,
+                     window: &mut Window,
+                     cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let name = field(suggested, "name", window, cx);
+        let folder = field(String::new(), "folder (optional)", window, cx);
+        let tags = field(String::new(), "tags, comma separated", window, cx);
+        let ws = cx.entity().downgrade();
+        let (n, f, t) = (name.clone(), folder.clone(), tags.clone());
+        let save = move |window: &mut Window, cx: &mut App| {
+            let name = n.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                return;
+            }
+            let folder = Some(f.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
+            let bookmark = tabula_config::QueryBookmark {
+                id: tabula_config::new_id(),
+                name,
+                folder,
+                tags: crate::bookmarks::parse_tags(&t.read(cx).value()),
+                sql: sql.clone(),
+            };
+            window.close_dialog(cx);
+            let note = match crate::bookmarks::add(bookmark) {
+                Ok(()) => Notification::success("Bookmark saved"),
+                Err(e) => Notification::error(format!("Cannot save the bookmark: {e}")),
+            };
+            window.push_notification(note, cx);
+            ws.update(cx, |ws, cx| {
+                if let Some(panel) = ws.bookmarks_panel.as_ref().and_then(|p| p.upgrade()) {
+                    panel.update(cx, |p, cx| p.reload(cx));
+                }
+            })
+            .ok();
+        };
+        let focus = name.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let save = save.clone();
+            dialog
+                .title("Bookmark statement")
+                .w(px(420.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&name))
+                        .child(Input::new(&folder))
+                        .child(Input::new(&tags)),
+                )
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("bookmark-save")
+                            .small()
+                            .primary()
+                            .label("Save")
+                            .on_click(move |_, window, cx| save(window, cx)),
+                    ),
+                )
+        });
+        window.defer(cx, move |window, cx| {
+            focus.update(cx, |i, cx| i.focus(window, cx))
+        });
+    }
+
     pub fn open_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ctx) = self.require_tool_context(window, cx) else {
             return;
@@ -1085,9 +1223,21 @@ type OpenTool = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
 /// Entries of the toolbar's Tools menu.
 const TOOL_ENTRIES: &[(&str, OpenTool)] = &[
     ("DDL Viewer", Workspace::open_ddl_viewer),
+    ("Table Designer", crate::table_designer::open_new_table),
     ("ER Diagram", Workspace::open_diagram),
+    (
+        "Query Builder",
+        crate::query_builder_view::open_query_builder,
+    ),
     ("Server Monitor", Workspace::open_server_monitor),
     ("AI Assistant", Workspace::open_ai),
+    ("Bookmarks", Workspace::open_bookmarks),
+    ("Schema Compare", Workspace::open_schema_compare),
+    ("Data Compare", Workspace::open_data_compare),
+    ("SQL Diff", Workspace::open_sql_diff),
+    ("Import Data…", Workspace::open_import),
+    ("Export Data…", Workspace::open_export_tool),
+    ("Data Transfer", Workspace::open_data_transfer),
 ];
 
 fn connection_choices(connections: &Connections) -> Vec<Choice<String>> {
@@ -1153,6 +1303,9 @@ impl Render for Workspace {
                     .update(cx, |c, cx| c.rename_symbol(window, cx));
             }))
             .on_action(cx.listener(|this, _: &AskAi, window, cx| this.open_ai(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &AddBookmark, window, cx| this.add_bookmark(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ExplainAnalyze, window, cx| {
                 this.active_console()
                     .clone()

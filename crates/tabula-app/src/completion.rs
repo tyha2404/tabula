@@ -65,10 +65,31 @@ impl CompletionProvider for SqlCompletion {
             start: text.offset_to_position(result.replace.start),
             end: text.offset_to_position(result.replace.end),
         };
-        let items = result
-            .items
+        let typed = sql
+            .get(result.replace.clone())
+            .unwrap_or_default()
+            .to_string();
+        let snippet_items: Vec<CompletionItem> = if typed.trim().is_empty() {
+            Vec::new()
+        } else {
+            snippets()
+                .completions(&typed)
+                .into_iter()
+                .map(|s| CompletionItem {
+                    kind: Some(CompletionItemKind::SNIPPET),
+                    detail: Some(s.description.clone()),
+                    text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                        range,
+                        new_text: expand_snippet(&s.body),
+                    })),
+                    label: s.trigger.clone(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let items = snippet_items
             .into_iter()
-            .map(|item| CompletionItem {
+            .chain(result.items.into_iter().map(|item| CompletionItem {
                 kind: Some(match item.kind {
                     ItemKind::Column => CompletionItemKind::FIELD,
                     ItemKind::Alias => CompletionItemKind::VARIABLE,
@@ -85,7 +106,7 @@ impl CompletionProvider for SqlCompletion {
                 })),
                 label: item.label,
                 ..Default::default()
-            })
+            }))
             .collect();
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
@@ -99,5 +120,74 @@ impl CompletionProvider for SqlCompletion {
             (chars.next(), chars.next()),
             (Some(c), None) if c.is_alphanumeric() || c == '_' || c == '.'
         )
+    }
+}
+
+/// Built-in snippets plus the user's `snippets.toml` (read once).
+fn snippets() -> &'static tabula_config::SnippetStore {
+    static STORE: std::sync::OnceLock<tabula_config::SnippetStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        tabula_config::SnippetStore::load_or_default(
+            &tabula_config::config_dir().join("snippets.toml"),
+        )
+    })
+}
+
+/// Snippet body with its placeholders replaced by their default text
+/// (`${1:table}` → `table`, `$0` / `$1` → nothing). The editor has no
+/// tab-stop navigation, so the defaults are left to be edited.
+pub fn expand_snippet(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('{') => {
+                chars.next();
+                let mut inner = String::new();
+                let mut depth = 1;
+                for c in chars.by_ref() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    inner.push(c);
+                }
+                if let Some((_, default)) = inner.split_once(':') {
+                    out.push_str(&expand_snippet(default));
+                }
+            }
+            Some(d) if d.is_ascii_digit() => {
+                while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_snippet;
+
+    #[test]
+    fn expands_placeholders_to_defaults() {
+        assert_eq!(
+            expand_snippet("SELECT ${1:*}\nFROM ${2:table}$0"),
+            "SELECT *\nFROM table"
+        );
+        assert_eq!(expand_snippet("a $1 b ${2} c $$"), "a  b  c $$");
+        assert_eq!(expand_snippet("x ${1:f(${2:y})}"), "x f(y)");
     }
 }

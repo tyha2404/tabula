@@ -19,6 +19,7 @@ tabula-diagram = { path = "crates/tabula-diagram" }
 tabula-transfer = { path = "crates/tabula-transfer" }
 tabula-report = { path = "crates/tabula-report" }
 tabula-ai = { path = "crates/tabula-ai" }
+tabula-introspect = { path = "crates/tabula-introspect" }
 
 anyhow = "1"
 async-trait = "0.1"

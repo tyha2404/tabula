@@ -218,6 +218,11 @@ impl RowSink for CsvSink {
                 self.original_len = file.seek(io::SeekFrom::End(0)).map_err(err)?;
                 (file, self.original_len == 0)
             }
+            ImportMode::Upsert => {
+                return Err(Error::Unsupported(
+                    "a CSV file has no keys to upsert into".into(),
+                ));
+            }
         };
         let mut out = BufWriter::new(file);
         if header {

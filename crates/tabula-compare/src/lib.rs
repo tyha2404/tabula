@@ -1,5 +1,11 @@
 //! Schema Compare and Data Compare engines.
 
+mod objects;
+mod stream;
+
+pub use objects::{Difference, ObjectKind, normalize_definition, object_ddl, requalify};
+pub use stream::*;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tabula_core::{Row, Value};
@@ -23,6 +29,50 @@ pub enum SchemaChange {
         name: String,
         statements: Vec<String>,
     },
+    /// A change to a view, materialized view, sequence, routine or trigger.
+    /// A changed object may need two changes (a drop early in the script and
+    /// a create late in it); both carry the same `kind`, `name` and
+    /// `difference`.
+    Object {
+        kind: ObjectKind,
+        /// The view / sequence name, `name(args)` for a routine,
+        /// `table.trigger` for a trigger.
+        name: String,
+        difference: Difference,
+        statements: Vec<String>,
+        /// Why an object that does not differ is part of the script.
+        note: Option<String>,
+    },
+}
+
+impl SchemaChange {
+    /// Name of the object the change concerns.
+    pub fn name(&self) -> &str {
+        match self {
+            SchemaChange::AddTable { name, .. }
+            | SchemaChange::DropTable { name, .. }
+            | SchemaChange::AlterTable { name, .. }
+            | SchemaChange::Object { name, .. } => name,
+        }
+    }
+
+    pub fn object_kind(&self) -> ObjectKind {
+        match self {
+            SchemaChange::Object { kind, .. } => *kind,
+            _ => ObjectKind::Table,
+        }
+    }
+
+    /// The SQL statements of the change.
+    pub fn statements(&self) -> Vec<String> {
+        match self {
+            SchemaChange::AddTable { ddl, .. } | SchemaChange::DropTable { ddl, .. } => {
+                vec![ddl.clone()]
+            }
+            SchemaChange::AlterTable { statements, .. }
+            | SchemaChange::Object { statements, .. } => statements.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +84,10 @@ pub struct SchemaDiff {
 /// transformed to match `source`.
 ///
 /// Changes are ordered so the script can be run top to bottom:
+/// 0. Triggers to drop (removed or changed), then views to drop (removed,
+///    changed, and — on PostgreSQL / SQLite — views depending on a table or
+///    view that is altered or dropped, which are re-created at the end),
+///    dependents first; routines to drop; sequences to create / alter.
 /// 1. `AddTable` for new tables, parents before children (foreign-key dependency order).
 ///    Foreign keys that form a cycle between new tables are left out of the `CREATE TABLE`
 ///    and added afterwards by `AlterTable` changes (`ALTER TABLE ... ADD CONSTRAINT`).
@@ -42,6 +96,13 @@ pub struct SchemaDiff {
 /// 2. `AlterTable` for tables present on both sides.
 /// 3. `DropTable` for removed tables, children before parents. Foreign keys forming a cycle
 ///    between dropped tables are dropped first (`AlterTable`; not possible on SQLite).
+/// 4. Sequences to drop, routines to create (PostgreSQL: `CREATE OR REPLACE`
+///    when the signature is unchanged), views to create (dependencies first;
+///    MySQL replaces a changed view with `CREATE OR REPLACE VIEW`), triggers
+///    to create.
+///
+/// Definitions of the source objects are re-qualified from the source schema
+/// to `schema` (see [`requalify`]).
 pub fn compare_schemas(
     dialect: Dialect,
     schema: Option<&str>,
@@ -49,6 +110,7 @@ pub fn compare_schemas(
     target: &SchemaObjects,
 ) -> SchemaDiff {
     let mut changes = Vec::new();
+    let mut touched: HashSet<String> = HashSet::new();
     let src_names: HashSet<&str> = source.tables.iter().map(|t| t.name.as_str()).collect();
     let tgt_tables: HashMap<&str, &Table> =
         target.tables.iter().map(|t| (t.name.as_str(), t)).collect();
@@ -99,6 +161,7 @@ pub fn compare_schemas(
         if let Some(tgt) = tgt_tables.get(t.name.as_str()) {
             let statements = diff_table(dialect, schema, tgt, t);
             if !statements.is_empty() {
+                touched.insert(t.name.clone());
                 changes.push(SchemaChange::AlterTable {
                     name: t.name.clone(),
                     statements,
@@ -134,13 +197,26 @@ pub fn compare_schemas(
     }
     for &i in plan.order.iter().rev() {
         let t = dropped[i];
+        touched.insert(t.name.clone());
         changes.push(SchemaChange::DropTable {
             name: t.name.clone(),
             ddl: generate_drop_table_ddl(dialect, schema, &t.name),
         });
     }
 
-    SchemaDiff { changes }
+    let qualifier = schema.or(Some(target.schema.as_str()));
+    let objects = objects::plan_objects(dialect, qualifier, source, target, &touched);
+    let mut all = Vec::with_capacity(changes.len() + 16);
+    all.extend(objects.drop_triggers);
+    all.extend(objects.drop_views);
+    all.extend(objects.drop_routines);
+    all.extend(objects.sequences);
+    all.extend(changes);
+    all.extend(objects.drop_sequences);
+    all.extend(objects.create_routines);
+    all.extend(objects.create_views);
+    all.extend(objects.create_triggers);
+    SchemaDiff { changes: all }
 }
 
 /// Creation order for a set of tables plus the foreign keys that must be split off

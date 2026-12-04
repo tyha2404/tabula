@@ -5,5 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+printpdf = "0.7"
 serde = { version = "1", features = ["derive"] }
 tabula-core = { workspace = true }
+ttf-parser = "0.19"

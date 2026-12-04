@@ -14,6 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -25,7 +26,10 @@ use tabula_core::DriverKind;
 use tabula_sql::TableMeta;
 
 use crate::databases::Databases;
-use crate::metadata::{MetaStatus, Metadata};
+use crate::metadata::{MetaStatus, Metadata, ObjectsState};
+use crate::objects::{
+    DmlKind, ObjectAction, ObjectKind, ObjectRef, catalog_table, dml_sql, group_objects,
+};
 
 /// Separates the parts of a tree item id (never appears in identifiers we show).
 const SEP: char = '\u{1f}';
@@ -40,6 +44,8 @@ pub enum ExplorerEvent {
     },
     /// The user focused a database (to work in it) or left the focus.
     Focus(Option<String>),
+    /// A context-menu action on a database object.
+    Object(ObjectAction),
 }
 
 /// Schemas a table search does not load on its own.
@@ -50,6 +56,9 @@ const SYSTEM_SCHEMAS: [&str; 4] = [
     "performance_schema",
 ];
 
+/// A schema to load after a rebuild (and whether to introspect it too).
+type Reload = (Entity<Metadata>, String, bool);
+
 fn is_system_schema(name: &str) -> bool {
     SYSTEM_SCHEMAS.contains(&name) || name.starts_with("pg_toast") || name.starts_with("pg_temp")
 }
@@ -57,8 +66,10 @@ fn is_system_schema(name: &str) -> bool {
 pub struct Explorer {
     tree: Entity<TreeState>,
     databases: Entity<Databases>,
-    /// Ids of expanded database, schema and table nodes.
+    /// Ids of expanded database, schema, group and table nodes.
     expanded: HashSet<String>,
+    /// Schemas opened at least once (their Tables group starts open).
+    opened_schemas: HashSet<String>,
     /// The default database was expanded once after connecting.
     auto_expanded: bool,
     /// Metadata caches being observed, by database key.
@@ -113,6 +124,7 @@ impl Explorer {
             tree,
             databases,
             expanded: HashSet::new(),
+            opened_schemas: HashSet::new(),
             auto_expanded: false,
             watched: HashMap::new(),
             search,
@@ -124,6 +136,7 @@ impl Explorer {
     /// Forget expanded nodes and observed caches (on connect / disconnect).
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.expanded.clear();
+        self.opened_schemas.clear();
         self.watched.clear();
         self.auto_expanded = false;
         self.focus = None;
@@ -222,9 +235,15 @@ impl Explorer {
                 self.metadata(db, cx);
             }
             (Some("s"), Some(db), Some(schema)) if expanded => {
+                if self.opened_schemas.insert(id.to_owned()) {
+                    self.expanded
+                        .insert(node_id('g', &[db, schema, ObjectKind::Table.key()]));
+                }
                 let schema = schema.to_owned();
-                self.metadata(db, cx)
-                    .update(cx, |m, cx| m.ensure_schema(&schema, cx));
+                self.metadata(db, cx).update(cx, |m, cx| {
+                    m.ensure_schema(&schema, cx);
+                    m.ensure_objects(&schema, cx);
+                });
             }
             _ => {}
         }
@@ -242,7 +261,7 @@ impl Explorer {
         };
         let query = self.query(cx);
         let mut items = Vec::new();
-        let mut reload: Vec<(Entity<Metadata>, String)> = Vec::new();
+        let mut reload: Vec<Reload> = Vec::new();
         match (multi, self.focus.clone()) {
             // Focused database: its schemas at the top; the box finds tables.
             (true, Some(db)) => {
@@ -291,8 +310,13 @@ impl Explorer {
             }
         }
         self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
-        for (meta, schema) in reload {
-            meta.update(cx, |m, cx| m.ensure_schema(&schema, cx));
+        for (meta, schema, objects) in reload {
+            meta.update(cx, |m, cx| {
+                m.ensure_schema(&schema, cx);
+                if objects {
+                    m.ensure_objects(&schema, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -305,33 +329,129 @@ impl Explorer {
         tables: &[TableMeta],
         query: &str,
     ) -> Vec<TreeItem> {
-        let placeholder = |id: String| vec![TreeItem::new(id, "…").disabled(true)];
         tables
             .iter()
             .filter(|t| query.is_empty() || t.name.to_lowercase().contains(query))
-            .map(|t| {
-                let tag = if t.view { 'v' } else { 't' };
-                let id = node_id(tag, &[db, schema, &t.name]);
+            .map(|t| self.table_node(db, schema, t, if t.view { 'v' } else { 't' }))
+            .collect()
+    }
+
+    /// A table, view or materialized view (`tag`) with its columns.
+    fn table_node(&self, db: &str, schema: &str, t: &TableMeta, tag: char) -> TreeItem {
+        let id = node_id(tag, &[db, schema, &t.name]);
+        let open = self.expanded.contains(&id);
+        let columns: Vec<TreeItem> = if t.columns.is_empty() {
+            Vec::new()
+        } else if !open {
+            vec![TreeItem::new(node_id('q', &[db, schema, &t.name]), "…").disabled(true)]
+        } else {
+            t.columns
+                .iter()
+                .map(|c| {
+                    let tag = if c.primary_key { 'k' } else { 'c' };
+                    TreeItem::new(
+                        node_id(tag, &[db, schema, &t.name, &c.name]),
+                        format!("{}  {}", c.name, c.type_name),
+                    )
+                })
+                .collect()
+        };
+        TreeItem::new(id, t.name.clone())
+            .expanded(open)
+            .children(columns)
+    }
+
+    /// A schema's objects grouped by kind (Tables, Views, …) with counts.
+    fn group_nodes(
+        &self,
+        db: &str,
+        schema: &str,
+        tables: &[TableMeta],
+        objects: Option<&ObjectsState>,
+        cx: &App,
+    ) -> Vec<TreeItem> {
+        let Some(driver) = self.databases.read(cx).kind() else {
+            return Vec::new();
+        };
+        let ready = match objects {
+            Some(ObjectsState::Ready(o)) => Some(o.as_ref()),
+            _ => None,
+        };
+        group_objects(driver, tables, ready)
+            .into_iter()
+            .map(|group| {
+                let kind = group.kind;
+                let id = node_id('g', &[db, schema, kind.key()]);
                 let open = self.expanded.contains(&id);
-                let columns: Vec<TreeItem> = if t.columns.is_empty() {
+                // Kinds only introspection knows about.
+                let from_objects = !matches!(kind, ObjectKind::Table | ObjectKind::View);
+                let pending: Option<TreeItem> = match objects {
+                    _ if !from_objects => None,
+                    Some(ObjectsState::Failed(e)) => Some(
+                        TreeItem::new(
+                            node_id('e', &[db, schema, kind.key()]),
+                            format!("Error: {e}"),
+                        )
+                        .disabled(true),
+                    ),
+                    Some(ObjectsState::Ready(_)) => None,
+                    _ => Some(
+                        TreeItem::new(node_id('l', &[db, schema, kind.key()]), "Loading…")
+                            .disabled(true),
+                    ),
+                };
+                let label = if pending.is_some() {
+                    kind.group_title().to_owned()
+                } else {
+                    group.title()
+                };
+                let children: Vec<TreeItem> = if let Some(p) = pending {
+                    vec![p]
+                } else if group.items.is_empty() {
                     Vec::new()
                 } else if !open {
-                    placeholder(node_id('q', &[db, schema, &t.name]))
+                    vec![TreeItem::new(node_id('p', &[db, schema, kind.key()]), "…").disabled(true)]
                 } else {
-                    t.columns
+                    group
+                        .items
                         .iter()
-                        .map(|c| {
-                            let tag = if c.primary_key { 'k' } else { 'c' };
-                            TreeItem::new(
-                                node_id(tag, &[db, schema, &t.name, &c.name]),
-                                format!("{}  {}", c.name, c.type_name),
-                            )
+                        .map(|item| match kind {
+                            ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView => {
+                                let tag = match kind {
+                                    ObjectKind::Table => 't',
+                                    ObjectKind::View => 'v',
+                                    _ => 'm',
+                                };
+                                match tables.iter().find(|t| t.name == item.name) {
+                                    Some(t) => self.table_node(db, schema, t, tag),
+                                    None => TreeItem::new(
+                                        node_id(tag, &[db, schema, &item.name]),
+                                        item.label.clone(),
+                                    ),
+                                }
+                            }
+                            ObjectKind::Routine => TreeItem::new(
+                                node_id(
+                                    'f',
+                                    &[db, schema, &item.name, item.extra.as_deref().unwrap_or("")],
+                                ),
+                                item.label.clone(),
+                            ),
+                            ObjectKind::Sequence => TreeItem::new(
+                                node_id('u', &[db, schema, &item.name]),
+                                item.label.clone(),
+                            ),
+                            ObjectKind::Trigger => TreeItem::new(
+                                node_id(
+                                    'r',
+                                    &[db, schema, &item.name, item.extra.as_deref().unwrap_or("")],
+                                ),
+                                item.label.clone(),
+                            ),
                         })
                         .collect()
                 };
-                TreeItem::new(id, t.name.clone())
-                    .expanded(open)
-                    .children(columns)
+                TreeItem::new(id, label).expanded(open).children(children)
             })
             .collect()
     }
@@ -346,7 +466,7 @@ impl Explorer {
         meta: &Entity<Metadata>,
         only: Option<&str>,
         query: &str,
-        reload: &mut Vec<(Entity<Metadata>, String)>,
+        reload: &mut Vec<Reload>,
         cx: &App,
     ) -> Vec<TreeItem> {
         let m = meta.read(cx);
@@ -376,8 +496,11 @@ impl Explorer {
             let wanted = self.expanded.contains(&schema_id)
                 || only.is_some()
                 || (searching && !is_system_schema(s));
-            if wanted && schema.tables.is_none() && !m.is_loading(s) && m.error(s).is_none() {
-                reload.push((meta.clone(), s.to_owned()));
+            let want_objects = wanted && !searching && m.objects(s).is_none();
+            if want_objects
+                || (wanted && schema.tables.is_none() && !m.is_loading(s) && m.error(s).is_none())
+            {
+                reload.push((meta.clone(), s.to_owned(), want_objects));
             }
             let children: Vec<TreeItem> = if !wanted {
                 if searching {
@@ -391,6 +514,7 @@ impl Explorer {
                     None => {
                         vec![TreeItem::new(node_id('l', &[db, s]), "Loading…").disabled(true)]
                     }
+                    Some(tables) if !searching => self.group_nodes(db, s, tables, m.objects(s), cx),
                     Some(tables) => {
                         let nodes = self.table_nodes(db, s, tables, query);
                         if nodes.is_empty() {
@@ -427,14 +551,238 @@ impl Explorer {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // Keep databases and schemas open; their contents reload.
         self.expanded
-            .retain(|id| id.starts_with('d') || id.starts_with('s'));
+            .retain(|id| id.starts_with('d') || id.starts_with('s') || id.starts_with('g'));
         self.databases.update(cx, |d, cx| d.refresh(cx));
+    }
+
+    /// Reload one schema's tables and objects.
+    fn refresh_schema(&mut self, db: &str, schema: &str, cx: &mut Context<Self>) {
+        let schema = schema.to_owned();
+        self.metadata(db, cx)
+            .update(cx, |m, cx| m.refresh_schema(&schema, cx));
+    }
+
+    /// "Generate SQL ▸ …": a DML template for a table or view, keyed by the
+    /// introspected primary key when the schema has been read.
+    fn generate_sql(
+        &mut self,
+        db: &str,
+        schema: &str,
+        table: &str,
+        dml: DmlKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(driver) = self.databases.read(cx).kind() else {
+            return;
+        };
+        let meta = self.metadata(db, cx);
+        let m = meta.read(cx);
+        let introspected = match m.objects(schema) {
+            Some(ObjectsState::Ready(o)) => o.tables.iter().find(|t| t.name == table).cloned(),
+            _ => None,
+        };
+        let model = introspected.or_else(|| {
+            m.catalog()
+                .schema(schema)
+                .and_then(|s| s.tables.as_ref())
+                .and_then(|ts| ts.iter().find(|t| t.name == table))
+                .map(catalog_table)
+        });
+        let Some(model) = model else {
+            return;
+        };
+        let sql = dml_sql(driver, schema, &model, dml);
+        cx.emit(ExplorerEvent::Object(ObjectAction::Sql {
+            database: (!db.is_empty()).then(|| db.to_owned()),
+            title: format!("{} {table}", dml.label()),
+            sql,
+        }));
+    }
+}
+
+/// The right-click menu of a tree node (`id` is its node id).
+fn object_menu(
+    explorer: WeakEntity<Explorer>,
+    id: &str,
+    mut menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let parts: Vec<String> = id.split(SEP).map(str::to_owned).collect();
+    let Some(tag) = parts.first().map(String::as_str) else {
+        return menu;
+    };
+    let db = parts.get(1).cloned().unwrap_or_default();
+    let database = (!db.is_empty()).then(|| db.clone());
+    let schema = parts.get(2).cloned().unwrap_or_default();
+    let name = parts.get(3).cloned().unwrap_or_default();
+    let extra = parts.get(4).cloned().filter(|e| !e.is_empty());
+    let kind = match tag {
+        "t" => Some(ObjectKind::Table),
+        "v" => Some(ObjectKind::View),
+        "m" => Some(ObjectKind::MaterializedView),
+        "f" => Some(ObjectKind::Routine),
+        "u" => Some(ObjectKind::Sequence),
+        "r" => Some(ObjectKind::Trigger),
+        _ => None,
+    };
+    let emit = {
+        let explorer = explorer.clone();
+        move |action: ObjectAction| {
+            let explorer = explorer.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let action = action.clone();
+                explorer
+                    .update(cx, |_, cx| cx.emit(ExplorerEvent::Object(action)))
+                    .ok();
+            }
+        }
+    };
+    let copy = |text: String| {
+        PopupMenuItem::new("Copy name")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+            })
+    };
+    let refresh = {
+        let explorer = explorer.clone();
+        let (db, schema) = (db.clone(), schema.clone());
+        PopupMenuItem::new("Refresh")
+            .icon(IconName::RefreshCw)
+            .on_click(move |_, _, cx| {
+                explorer
+                    .update(cx, |e, cx| e.refresh_schema(&db, &schema, cx))
+                    .ok();
+            })
+    };
+    let new_table = PopupMenuItem::new("New table…")
+        .icon(IconName::Plus)
+        .on_click(emit(ObjectAction::EditTable {
+            database: database.clone(),
+            schema: schema.clone(),
+            table: None,
+        }));
+
+    match (tag, kind) {
+        ("s", _) => {
+            // A schema node is `s␟db␟schema`.
+            menu.item(new_table).separator().item(refresh)
+        }
+        ("g", _) => {
+            if name == ObjectKind::Table.key() {
+                menu = menu.item(new_table).separator();
+            }
+            menu.item(refresh)
+        }
+        ("k" | "c", _) => menu.item(copy(parts.get(4).cloned().unwrap_or_default())),
+        (_, Some(kind)) => {
+            let target = ObjectRef {
+                database: database.clone(),
+                schema: schema.clone(),
+                kind,
+                name: name.clone(),
+                extra,
+            };
+            let relation = matches!(
+                kind,
+                ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+            );
+            if relation {
+                let open = {
+                    let explorer = explorer.clone();
+                    let (database, schema, table) =
+                        (database.clone(), schema.clone(), name.clone());
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let (database, schema, table) =
+                            (database.clone(), schema.clone(), table.clone());
+                        explorer
+                            .update(cx, |_, cx| {
+                                cx.emit(ExplorerEvent::OpenTable {
+                                    database,
+                                    schema,
+                                    table,
+                                })
+                            })
+                            .ok();
+                    }
+                };
+                menu = menu.item(
+                    PopupMenuItem::new("Open")
+                        .icon(IconName::Table)
+                        .on_click(open),
+                );
+            }
+            menu = menu.item(
+                PopupMenuItem::new("View DDL")
+                    .icon(IconName::FileText)
+                    .on_click(emit(ObjectAction::ViewDdl(target.clone()))),
+            );
+            if relation {
+                let templates: &[DmlKind] = if kind == ObjectKind::Table {
+                    &DmlKind::ALL
+                } else {
+                    &[DmlKind::Select]
+                };
+                let explorer = explorer.clone();
+                let (db, schema, table) = (db.clone(), schema.clone(), name.clone());
+                menu = menu.submenu("Generate SQL", window, cx, move |mut sub, _, _| {
+                    for dml in templates {
+                        let dml = *dml;
+                        let explorer = explorer.clone();
+                        let (db, schema, table) = (db.clone(), schema.clone(), table.clone());
+                        sub =
+                            sub.item(PopupMenuItem::new(dml.label()).on_click(move |_, _, cx| {
+                                explorer
+                                    .update(cx, |e, cx| {
+                                        e.generate_sql(&db, &schema, &table, dml, cx)
+                                    })
+                                    .ok();
+                            }));
+                    }
+                    sub
+                });
+            }
+            if relation {
+                menu = menu.item(
+                    PopupMenuItem::new("Export all rows…")
+                        .icon(IconName::Download)
+                        .on_click(emit(ObjectAction::Export(target.clone()))),
+                );
+            }
+            menu = menu.separator().item(copy(name.clone()));
+            if kind == ObjectKind::Table {
+                menu = menu.item(
+                    PopupMenuItem::new("Edit table…")
+                        .icon(IconName::Pencil)
+                        .on_click(emit(ObjectAction::EditTable {
+                            database: database.clone(),
+                            schema: schema.clone(),
+                            table: Some(name.clone()),
+                        })),
+                );
+            }
+            if relation {
+                menu = menu
+                    .item(
+                        PopupMenuItem::new("Drop…")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .on_click(emit(ObjectAction::Drop(target))),
+                    )
+                    .separator()
+                    .item(refresh);
+            }
+            menu
+        }
+        _ => menu,
     }
 }
 
 impl Render for Explorer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let explorer = cx.entity().downgrade();
+        let menu_explorer = explorer.clone();
         let muted = cx.theme().muted_foreground;
         let focus = self.focus.clone();
         let d = self.databases.read(cx);
@@ -516,100 +864,109 @@ impl Render for Explorer {
             .when_some(message, |this, msg| {
                 this.child(div().px_3().py_1().text_sm().text_color(muted).child(msg))
             })
-            .child(div().flex_1().min_h_0().child(tree(
-                &self.tree,
-                move |ix, entry, selected, _, cx| {
-                    let item = entry.item();
-                    let id = item.id.to_string();
-                    let parts: Vec<&str> = id.split(SEP).collect();
-                    let tag = parts.first().copied().unwrap_or_default();
-                    let icon = match tag {
-                        "d" => Some(IconName::Server),
-                        "s" => Some(IconName::Database),
-                        "t" => Some(IconName::Table),
-                        "v" => Some(IconName::Eye),
-                        "k" => Some(IconName::KeyRound),
-                        "c" => Some(IconName::Columns3),
-                        _ => None,
-                    };
-                    let target = match parts.as_slice() {
-                        ["t" | "v", db, schema, table] => Some((
-                            (!db.is_empty()).then(|| db.to_string()),
-                            schema.to_string(),
-                            table.to_string(),
-                        )),
-                        _ => None,
-                    };
-                    let explorer = explorer.clone();
-                    // Top-level databases (or schemas) can be focused.
-                    let focus_target = (!focused && entry.depth() == 0 && tag == top_tag)
-                        .then(|| parts.last().map(|p| p.to_string()))
-                        .flatten();
-                    let focus_explorer = explorer.clone();
+            .child(
+                div().flex_1().min_h_0().child(
+                    tree(&self.tree, move |ix, entry, selected, _, cx| {
+                        let item = entry.item();
+                        let id = item.id.to_string();
+                        let parts: Vec<&str> = id.split(SEP).collect();
+                        let tag = parts.first().copied().unwrap_or_default();
+                        let icon = match tag {
+                            "d" => Some(IconName::Server),
+                            "s" => Some(IconName::Database),
+                            "t" => Some(IconName::Table),
+                            "v" => Some(IconName::Eye),
+                            "m" => Some(IconName::Layers),
+                            "f" => Some(IconName::Braces),
+                            "u" => Some(IconName::Hash),
+                            "r" => Some(IconName::Zap),
+                            "g" => Some(IconName::FolderClosed),
+                            "k" => Some(IconName::KeyRound),
+                            "c" => Some(IconName::Columns3),
+                            _ => None,
+                        };
+                        let target = match parts.as_slice() {
+                            ["t" | "v" | "m", db, schema, table] => Some((
+                                (!db.is_empty()).then(|| db.to_string()),
+                                schema.to_string(),
+                                table.to_string(),
+                            )),
+                            _ => None,
+                        };
+                        let explorer = explorer.clone();
+                        // Top-level databases (or schemas) can be focused.
+                        let focus_target = (!focused && entry.depth() == 0 && tag == top_tag)
+                            .then(|| parts.last().map(|p| p.to_string()))
+                            .flatten();
+                        let focus_explorer = explorer.clone();
 
-                    ListItem::new(ix)
-                        .group("explorer-row")
-                        .selected(selected)
-                        .pl(px(12.) + px(16.) * entry.depth() as f32)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .text_sm()
-                                .when(entry.is_disabled(), |this| {
-                                    this.text_color(cx.theme().muted_foreground)
-                                })
-                                .when_some(icon, |this, icon| {
-                                    this.child(
-                                        Icon::new(icon)
-                                            .small()
-                                            .text_color(cx.theme().muted_foreground),
-                                    )
-                                })
-                                .child(div().flex_1().truncate().child(item.label.clone()))
-                                .when_some(focus_target, |this, name| {
-                                    this.child(
-                                        div()
-                                            .invisible()
-                                            .group_hover("explorer-row", |s| s.visible())
-                                            .child(
-                                                Button::new(("focus", ix))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Crosshair)
-                                                    .tooltip("Focus: work in this one only")
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        focus_explorer
-                                                            .update(cx, |e, cx| {
-                                                                e.set_focus(
-                                                                    Some(name.clone()),
-                                                                    window,
-                                                                    cx,
-                                                                )
-                                                            })
-                                                            .ok();
-                                                    }),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .on_click(move |event, _, cx| {
-                            if event.click_count() < 2 {
-                                return;
-                            }
-                            if let Some((database, schema, table)) = target.clone() {
-                                explorer
-                                    .update(cx, |_, cx| {
-                                        cx.emit(ExplorerEvent::OpenTable {
-                                            database,
-                                            schema,
-                                            table,
-                                        })
+                        ListItem::new(ix)
+                            .group("explorer-row")
+                            .selected(selected)
+                            .pl(px(12.) + px(16.) * entry.depth() as f32)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_sm()
+                                    .when(entry.is_disabled(), |this| {
+                                        this.text_color(cx.theme().muted_foreground)
                                     })
-                                    .ok();
-                            }
-                        })
-                },
-            )))
+                                    .when_some(icon, |this, icon| {
+                                        this.child(
+                                            Icon::new(icon)
+                                                .small()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                    })
+                                    .child(div().flex_1().truncate().child(item.label.clone()))
+                                    .when_some(focus_target, |this, name| {
+                                        this.child(
+                                            div()
+                                                .invisible()
+                                                .group_hover("explorer-row", |s| s.visible())
+                                                .child(
+                                                    Button::new(("focus", ix))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Crosshair)
+                                                        .tooltip("Focus: work in this one only")
+                                                        .on_click(move |_, window, cx| {
+                                                            cx.stop_propagation();
+                                                            focus_explorer
+                                                                .update(cx, |e, cx| {
+                                                                    e.set_focus(
+                                                                        Some(name.clone()),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .ok();
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .on_click(move |event, _, cx| {
+                                if event.click_count() < 2 {
+                                    return;
+                                }
+                                if let Some((database, schema, table)) = target.clone() {
+                                    explorer
+                                        .update(cx, |_, cx| {
+                                            cx.emit(ExplorerEvent::OpenTable {
+                                                database,
+                                                schema,
+                                                table,
+                                            })
+                                        })
+                                        .ok();
+                                }
+                            })
+                    })
+                    .context_menu(move |_, entry, menu, window, cx| {
+                        object_menu(menu_explorer.clone(), &entry.item().id, menu, window, cx)
+                    }),
+                ),
+            )
     }
 }

@@ -469,6 +469,10 @@ pub enum ResultsEvent {
         changes: Vec<Change>,
     },
     /// Reload a result set from the server with rewritten SQL (pagination/filter/sort).
+    /// Open `sql` in a new console named `title` (foreign-key navigation).
+    OpenQuery { title: String, sql: String },
+    /// Export every row of `sql` to a file (re-run, streamed).
+    ExportAll { sql: String, table: Option<String> },
     ReloadServer {
         sql: String,
         /// Counts the rows matching the filters (server mode only).
@@ -750,9 +754,12 @@ impl ResultsPanel {
         let base_sql = server
             .as_ref()
             .map_or(self.current_sql.clone(), |s| s.base_sql.clone());
+        // Paging re-runs the text without its bind values: not for
+        // parameterized statements.
         let is_query = plan_kind.is_none()
             && tabula_sql::analyze(&base_sql, self.dialect).kind
-                == tabula_sql::StatementKind::Query;
+                == tabula_sql::StatementKind::Query
+            && tabula_sql::extract_params(&base_sql, self.dialect).is_empty();
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter rows…  (or column: text)"));
         let subscriptions = vec![
@@ -874,15 +881,39 @@ impl ResultsPanel {
 
     // ----- copy / export ------------------------------------------------------
 
-    fn export_options(&self, set_ix: usize) -> Options {
+    fn export_options(&self, set_ix: usize, cx: &App) -> Options {
+        let set = &self.sets[set_ix];
+        // Key columns (as named in the result) of an editable result.
+        let key_columns = match &set.edit {
+            Editability::Editable(target) => {
+                let data = &set.table.read(cx).delegate().data;
+                target
+                    .key
+                    .iter()
+                    .filter_map(|&k| data.columns.get(k).map(|c| c.name.clone()))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         Options {
-            table: self.sets[set_ix]
+            table: set
                 .source_table
                 .clone()
                 .unwrap_or_else(|| "my_table".into()),
             dialect: self.dialect,
+            key_columns,
             ..Options::default()
         }
+    }
+
+    /// Export formats offered for a result: UPDATE / upsert only when the
+    /// rows have a known primary key.
+    fn export_formats(&self, set_ix: usize) -> Vec<Format> {
+        let mut formats = Format::FILES.to_vec();
+        if matches!(self.sets[set_ix].edit, Editability::Editable(_)) {
+            formats.extend(Format::KEYED);
+        }
+        formats
     }
 
     /// Ctrl+C: the selected cell's value, row (TSV) or column (one per line).
@@ -920,7 +951,7 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let options = self.export_options(set_ix);
+        let options = self.export_options(set_ix, cx);
         let table = self.sets[set_ix].table.read(cx);
         let data = &table.delegate().data;
         let row = match target {
@@ -951,6 +982,20 @@ impl ResultsPanel {
         );
     }
 
+    /// Export every row of a result set: the statement is re-run and
+    /// streamed to a file by the Export tool (not through the grid).
+    fn export_all(&mut self, set_ix: usize, cx: &mut Context<Self>) {
+        let set = &self.sets[set_ix];
+        let sql = set
+            .server
+            .as_ref()
+            .map_or_else(|| set.sql.clone(), |s| s.base_sql.clone());
+        cx.emit(ResultsEvent::ExportAll {
+            sql,
+            table: set.source_table.clone(),
+        });
+    }
+
     /// Ask for a file and write the visible rows of a result set to it.
     fn export(
         &mut self,
@@ -959,7 +1004,7 @@ impl ResultsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let options = self.export_options(set_ix);
+        let options = self.export_options(set_ix, cx);
         let snapshot = self.sets[set_ix].table.read(cx).delegate().data.snapshot();
         let base = self.sets[set_ix]
             .source_table
@@ -1009,6 +1054,171 @@ impl ResultsPanel {
         .detach();
     }
 
+    /// Print the loaded rows as a report (PDF with an embedded Unicode font,
+    /// or printable HTML).
+    fn export_report(
+        &mut self,
+        set_ix: usize,
+        pdf: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let set = &self.sets[set_ix];
+        let snapshot = set.table.read(cx).delegate().data.snapshot();
+        let base = set
+            .source_table
+            .as_deref()
+            .map(|t| t.rsplit('.').next().unwrap_or(t).to_owned())
+            .unwrap_or_else(|| "report".into());
+        let wide = snapshot.columns.len() > 6;
+        let report = tabula_report::Report {
+            title: set
+                .source_table
+                .clone()
+                .unwrap_or_else(|| set.title.to_string()),
+            page_size: tabula_report::PageSize::A4,
+            orientation: if wide {
+                tabula_report::Orientation::Landscape
+            } else {
+                tabula_report::Orientation::Portrait
+            },
+            sql: set.sql.clone(),
+            show_row_numbers: true,
+        };
+        let ext = if pdf { "pdf" } else { "html" };
+        let dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picked = cx.prompt_for_new_path(&dir, Some(&format!("{base}.{ext}")));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let target = path.clone();
+            let written = cx
+                .background_spawn(async move {
+                    let rows: Vec<Row> = snapshot.rows().cloned().collect();
+                    let data = tabula_report::ReportData {
+                        columns: &snapshot.columns,
+                        rows: &rows,
+                    };
+                    let bytes = if pdf {
+                        tabula_report::render_pdf(&report, &data).map_err(std::io::Error::other)?
+                    } else {
+                        tabula_report::render_html(&report, &data).into_bytes()
+                    };
+                    std::fs::write(&target, bytes)?;
+                    Ok::<_, std::io::Error>(rows.len())
+                })
+                .await;
+            let note = match written {
+                Ok(n) => {
+                    Notification::success(format!("Report of {n} rows saved to {}", path.display()))
+                }
+                Err(e) => Notification::error(format!("Report to {} failed: {e}", path.display())),
+            };
+            notify(cx, note);
+        })
+        .detach();
+    }
+
+    /// Foreign-key navigation from a cell: the referenced row (when the cell
+    /// is in a FK column) and the rows of other tables referencing this row.
+    /// Returns `(menu label, console title, SQL)`.
+    fn reference_queries(
+        &self,
+        set_ix: usize,
+        row: usize,
+        col: usize,
+        cx: &App,
+    ) -> Vec<(String, String, String)> {
+        let set = &self.sets[set_ix];
+        let Editability::Editable(target) = &set.edit else {
+            return Vec::new();
+        };
+        let data = &set.table.read(cx).delegate().data;
+        if row >= data.visible_len() {
+            return Vec::new();
+        }
+        let values = data.visible_row(row);
+        let meta = self.metadata.read(cx);
+        let catalog = meta.catalog();
+        let Some(schema) = target
+            .schema
+            .clone()
+            .or_else(|| self.default_schema.clone())
+            .or_else(|| catalog.default_schema.clone())
+        else {
+            return Vec::new();
+        };
+        let dialect = self.dialect;
+        let q = |s: &str| tabula_export::quote_ident(s, dialect);
+        let value_of = |column: &str| {
+            target
+                .columns
+                .iter()
+                .position(|c| c == column)
+                .map(|i| &values[i])
+        };
+        let condition = |pairs: &[(String, &Value)]| {
+            pairs
+                .iter()
+                .map(|(c, v)| match v {
+                    Value::Null => format!("{} IS NULL", q(c)),
+                    v => format!("{} = {}", q(c), tabula_export::sql_literal(v, dialect)),
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let (outgoing, incoming) = meta.table_foreign_keys(&schema, &target.table);
+        let this_column = target.columns.get(col).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for fk in outgoing {
+            if !fk.iter().any(|p| p.source_column == this_column) {
+                continue;
+            }
+            let pairs: Option<Vec<(String, &Value)>> = fk
+                .iter()
+                .map(|p| value_of(&p.source_column).map(|v| (p.target_column.clone(), v)))
+                .collect();
+            let Some(pairs) = pairs else { continue };
+            if pairs.iter().any(|(_, v)| v.is_null()) {
+                continue; // no referenced row
+            }
+            let f = &fk[0];
+            out.push((
+                format!("Open referenced row in {}", f.target_table),
+                f.target_table.clone(),
+                format!(
+                    "SELECT * FROM {}.{} WHERE {}",
+                    q(&f.target_schema),
+                    q(&f.target_table),
+                    condition(&pairs)
+                ),
+            ));
+        }
+        for fk in incoming {
+            let pairs: Option<Vec<(String, &Value)>> = fk
+                .iter()
+                .map(|p| value_of(&p.target_column).map(|v| (p.source_column.clone(), v)))
+                .collect();
+            let Some(pairs) = pairs else { continue };
+            let f = &fk[0];
+            let source_schema = meta.foreign_key_schema(f).unwrap_or(&schema).to_owned();
+            out.push((
+                format!("Rows in {} referencing this", f.source_table),
+                f.source_table.clone(),
+                format!(
+                    "SELECT * FROM {}.{} WHERE {}",
+                    q(&source_schema),
+                    q(&f.source_table),
+                    condition(&pairs)
+                ),
+            ));
+        }
+        out
+    }
+
     /// The context menu of a right-clicked cell: filter, edit, copy.
     fn open_cell_menu(
         &mut self,
@@ -1029,8 +1239,21 @@ impl ResultsPanel {
             .update(cx, |t, cx| t.set_selected_cell(row, col, cx));
         let panel = cx.entity().downgrade();
         let editable = self.can_edit(set_ix);
+        let navigation = self.reference_queries(set_ix, row, col, cx);
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
             let mut menu = filter_menu(menu, panel.clone(), set_ix, row, col).separator();
+            if !navigation.is_empty() {
+                for (label, title, sql) in navigation.clone() {
+                    let panel = panel.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let (title, sql) = (title.clone(), sql.clone());
+                        panel
+                            .update(cx, |_, cx| cx.emit(ResultsEvent::OpenQuery { title, sql }))
+                            .ok();
+                    }));
+                }
+                menu = menu.separator();
+            }
             if editable {
                 menu = edit_menu(menu, panel.clone(), set_ix, row).separator();
             }
@@ -1728,6 +1951,7 @@ impl ResultsPanel {
         };
         let panel = cx.entity().downgrade();
         let export_panel = panel.clone();
+        let export_formats = self.export_formats(set_ix);
 
         h_flex()
             .gap_2()
@@ -1835,7 +2059,33 @@ impl ResultsPanel {
                     .icon(IconName::Download)
                     .label("Export")
                     .dropdown_menu(move |mut menu, _, _| {
-                        for f in Format::ALL {
+                        let panel = export_panel.clone();
+                        menu = menu
+                            .item(PopupMenuItem::new("Export all rows…").on_click(
+                                move |_, _, cx| {
+                                    panel.update(cx, |p, cx| p.export_all(set_ix, cx)).ok();
+                                },
+                            ))
+                            .separator();
+                        for pdf in [true, false] {
+                            let panel = export_panel.clone();
+                            let label = if pdf {
+                                "Report (PDF)…"
+                            } else {
+                                "Report (HTML, printable)…"
+                            };
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    panel
+                                        .update(cx, |p, cx| {
+                                            p.export_report(set_ix, pdf, window, cx)
+                                        })
+                                        .ok();
+                                },
+                            ));
+                        }
+                        menu = menu.separator();
+                        for f in export_formats.clone() {
                             let panel = export_panel.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("{f} (.{})…", f.extension())).on_click(

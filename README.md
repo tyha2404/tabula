@@ -20,7 +20,11 @@ A fast, native database IDE written 100% in Rust (**GPUI** + **gpui-kit**).
 - **Dialect-aware script splitting**: `tabula-sql` handles strings, quoted identifiers, comments, PostgreSQL `$$` bodies, MySQL `DELIMITER`, and `BEGIN … END` blocks. Automatically jumps the cursor to server-reported error positions.
 - **Transaction control**: **Tx: Auto** (commits each statement) or **Tx: Manual** (keeps a transaction open until **Commit** / **Rollback**). Prompts before closing tabs or disconnecting with an open transaction.
 - **Safety confirmations**: Prompts before running `UPDATE`/`DELETE` without `WHERE`, `DROP`, `TRUNCATE`, `ALTER … DROP`, or any modifying statement on a **Production** connection.
-- **Code completion**: Context-aware suggestions for tables, columns (including aliases), schemas, CTEs, keywords, and common functions backed by the metadata cache.
+- **Code completion**: Context-aware suggestions for tables, columns (including aliases), schemas, CTEs, keywords, and common functions backed by the metadata cache, plus live templates (`sel`, `ins`, `upd`, `join`; user snippets in `snippets.toml`).
+- **Inspections while typing**: unknown tables/columns, `= NULL` comparisons, `UPDATE`/`DELETE` without `WHERE`, syntax errors — underlined with tooltips. **Alt+Enter** offers quick fixes and refactorings (Expand `*`, Qualify columns, Format statement); **Shift+F6** renames an alias or CTE.
+- **Formatter** (`Ctrl+Alt+L`): token-preserving, undoable, formats the selection or the whole buffer.
+- **Query parameters**: `:name`, `$1`, `?`, `${var}` prompt for values (remembered) and are sent as real bind parameters on all three databases.
+- **Explain plans**: `Ctrl+E` (Explain) and `Ctrl+Shift+E` (Explain Analyze — PostgreSQL runs it inside a transaction or savepoint that is always rolled back), shown as a cost tree with the expensive nodes highlighted.
 
 ### Result Grid & Inline Editing
 - **Fast streaming**: Results stream in immutable batches (`Columns → Rows… → Done`), rendering initial rows immediately without blocking the UI.
@@ -28,14 +32,26 @@ A fast, native database IDE written 100% in Rust (**GPUI** + **gpui-kit**).
   - Click column headers to sort (numeric sorting, `NULL`s last).
   - Quick filter box: matches across all columns or a specific column via `column: text`.
   - **Column filters**: Header funnel popup supporting conditions (`contains`, `=`, `≠`, `<`, `≤`, `>`, `≥`, `is NULL`, etc.) or a searchable checklist of distinct values with counts.
-- **Copy & Export**: Copy cells, rows, or columns, and export visible rows to CSV, TSV, JSON, SQL `INSERT`, or Markdown (streamed off the UI thread).
+- **Server paging**: fetch one page (500 rows) at a time with a background `count(*)`; column filters and sorting are pushed to the server as `WHERE` / `ORDER BY` (dialect-correct literals, injection-safe).
+- **Foreign-key navigation**: right-click a cell to open the referenced row, or the rows of other tables referencing this one.
+- **Copy & Export**: Copy cells, rows, or columns, and export to CSV, TSV, **Excel (.xlsx)**, JSON, JSON Lines, SQL `INSERT`, SQL `UPDATE` / upsert (keyed results), Markdown, XML, or HTML; print a **PDF / HTML report** (embedded Unicode font, paginated).
 - **Value viewer**: Inspect full cell values (pretty-printed JSON, hex dump for binary) or entire rows.
-- **Inline grid editing**: Available for plain `SELECT` queries from a single table with a primary key. Edits, inserts, and deletes are staged with color highlights, previewable as SQL (**Preview**), and committed in a single transaction (**Submit** / `Ctrl+S`).
+- **Inline grid editing**: Available for plain `SELECT` queries from a single table with a primary key. Edits, inserts, deletes and duplicated rows are staged with color highlights, previewable as SQL (**Preview**), and committed in a single transaction (**Submit** / `Ctrl+S`). Optional optimistic locking detects rows changed by someone else since they were loaded.
 
 ### Explorer, History & Settings
 - **Database Explorer**: Tree view of Database → Schema → Table → Column (with types and primary keys). Supports database search, focusing a single database, and searching tables across its schemas.
 - **Query History**: Append-only log (`history.jsonl`, newest 5,000 kept). Searchable by SQL or connection name (`Ctrl+Alt+E`).
 - **AI Assistant (`Ctrl+I` / `Cmd+I`)**: Natural-language to SQL, query explanation, error fixing, optimization, and dialect conversion. Supports **Anthropic (Claude)**, **Google AI Studio (Gemini)**, and **OpenAI / Compatible** endpoints with API keys stored in the OS keychain and schema-only context.
+- **Explorer objects**: each schema groups Tables, Views, Materialized views, Functions / Procedures, Sequences and Triggers (full introspection); right-click for Open, View DDL, Generate SQL (SELECT / INSERT / UPDATE / DELETE), Edit table, Drop (with the exact SQL confirmed), Refresh.
+- **Tools menu**:
+  - **DDL Viewer** and **Table Designer** (create / alter with live SQL preview, applied in a transaction where the database allows it).
+  - **ER Diagram** (crow's-foot notation, drag / pan / zoom, auto layout, SVG export, saved `.tabula-diagram` layouts) and **Query Builder** (tables, FK joins, columns / aggregates, WHERE / HAVING groups, two-way SQL sync, preview).
+  - **Schema Compare** (tables, views, materialized views, sequences, functions, triggers; diff tree, side-by-side DDL, dependency-ordered migration script, apply, snapshots), **Data Compare** (streaming merge by key — 1M-row tables in seconds — with highlighted differences, cancel and a sync script) and **SQL Diff** (two consoles or pasted texts).
+  - **Import Data**: CSV / TSV, Excel (.xlsx / .xls / .ods) and JSON / JSON Lines; preview, column mapping with type conversion or a new table with inferred types; append / truncate first / upsert by key; stop at the first error or skip bad rows (listed with row number and reason, saveable as CSV).
+  - **Export Data**: every row of a query or table streamed straight to a file (CSV / TSV / Excel / JSON / SQL …, optional gzip) with progress and Cancel, bounded memory.
+  - **Data Transfer**: several tables at once between connections and database types, created with mapped types, copied in foreign-key order (optionally in parallel) with verified row counts.
+  - Import and transfer settings can be saved as **presets** and re-run.
+  - **Server Monitor** (sessions with confirmed Cancel / Kill, auto refresh, backup via `pg_dump` / `mysqldump` / `sqlite3`), **Bookmarks** (`Ctrl+D`), and the **AI Assistant**.
 - **Settings (`settings.toml`)**: Configure theme (Light / Dark / System), UI and editor fonts, line numbers, wrapping, row limits, confirmation prompts, default transaction mode, and SSH trust policy.
 
 ---
@@ -124,6 +140,12 @@ On macOS, replace `Ctrl` with `Cmd` for all shortcuts below except `Ctrl+Space`.
 | `Ctrl+C` *(grid)* | Copy selected cell, row (TSV), or column |
 | `F2` / Double-click *(grid)* | Edit cell (`Enter` keeps, `Esc` cancels) |
 | `Ctrl+S` *(grid)* | Submit staged edits |
+| `Ctrl+Alt+L` | Format SQL (undoable) |
+| `Alt+Enter` | Quick fixes & refactorings |
+| `Shift+F6` | Rename alias / CTE |
+| `Ctrl+E` / `Ctrl+Shift+E` | Explain / Explain Analyze |
+| `Ctrl+I` | AI assistant |
+| `Ctrl+D` | Bookmark the current statement |
 | `Ctrl+Alt+E` | Open Query History |
 | `Ctrl+,` | Open Settings |
 | `Ctrl+Q` | Quit |
@@ -144,7 +166,8 @@ crates/
 ├── tabula-transfer # data import / export & cross-connection transfer
 ├── tabula-compare  # schema and data comparison / diff generation
 ├── tabula-diagram  # ER diagram layout & models
-├── tabula-report   # report models & rendering
+├── tabula-introspect # full schema introspection (tables, indexes, constraints, views, routines, triggers) into tabula-meta
+├── tabula-report   # report models, HTML and PDF rendering
 ├── tabula-ai       # AI assistant clients and SQL prompt builders
 └── tabula-app      # GPUI desktop application (binary: `tabula`)
 ```

@@ -87,7 +87,8 @@ async fn apply_changes(c: &Conn, d: Dialect, changes: &[SchemaChange]) -> Result
             SchemaChange::AddTable { ddl, .. } | SchemaChange::DropTable { ddl, .. } => {
                 apply(c, d, ddl).await?
             }
-            SchemaChange::AlterTable { statements, .. } => {
+            SchemaChange::AlterTable { statements, .. }
+            | SchemaChange::Object { statements, .. } => {
                 for s in statements {
                     apply(c, d, s).await?;
                 }
