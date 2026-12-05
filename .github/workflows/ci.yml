@@ -11,30 +11,6 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17-alpine
-        env:
-          POSTGRES_USER: tabula
-          POSTGRES_PASSWORD: tabula
-          POSTGRES_DB: tabula
-        ports: ["54329:5432"]
-        options: >-
-          --health-cmd "pg_isready -U tabula" --health-interval 2s --health-retries 30
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: root
-          MYSQL_DATABASE: tabula
-          MYSQL_USER: tabula
-          MYSQL_PASSWORD: tabula
-        ports: ["33069:3306"]
-        options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -utabula -ptabula"
-          --health-interval 3s --health-retries 40
-    env:
-      TABULA_TEST_PG_URL: postgres://tabula:tabula@localhost:54329/tabula
-      TABULA_TEST_MYSQL_URL: mysql://tabula:tabula@localhost:33069/tabula
     steps:
       - uses: actions/checkout@v4
       - name: Install GPUI system libraries
@@ -45,6 +21,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Same databases as local runs (PostgreSQL with TLS on, MySQL 8.4),
+      # so the TLS tests have a server that speaks TLS.
+      - name: Start test databases
+        run: scripts/test-db.sh up | sed 's/^export //' >> "$GITHUB_ENV"
       - run: cargo test --workspace
 
   macos:
