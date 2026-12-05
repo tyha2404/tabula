@@ -20,6 +20,10 @@ pub enum Error {
     #[error("query cancelled")]
     Cancelled,
 
+    /// A grid save found the row changed or gone since it was loaded.
+    #[error("{0}")]
+    Conflict(String),
+
     /// The operation is not supported by this driver.
     #[error("not supported: {0}")]
     Unsupported(String),

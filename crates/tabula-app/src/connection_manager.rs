@@ -54,6 +54,40 @@ fn choices<T: Clone + PartialEq + std::fmt::Display + 'static>(values: &[T]) -> 
         .collect()
 }
 
+/// A database family in the Type dropdown, shown with its logo.
+#[derive(Clone)]
+pub struct KindChoice(DriverKind);
+
+impl KindChoice {
+    fn row(&self) -> Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(crate::assets::driver_icon(self.0).size_4())
+            .child(self.0.to_string())
+    }
+}
+
+impl SearchableListItem for KindChoice {
+    type Value = DriverKind;
+
+    fn title(&self) -> SharedString {
+        self.0.to_string().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.row().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.row()
+    }
+
+    fn value(&self) -> &DriverKind {
+        &self.0
+    }
+}
+
 fn index_of<T: PartialEq>(values: &[T], value: &T) -> Option<IndexPath> {
     values.iter().position(|v| v == value).map(IndexPath::new)
 }
@@ -83,7 +117,7 @@ pub struct ConnectionManager {
     password: Entity<InputState>,
     database: Entity<InputState>,
     root_cert: Entity<InputState>,
-    kind: Entity<SelectState<Vec<Choice<DriverKind>>>>,
+    kind: Entity<SelectState<Vec<KindChoice>>>,
     ssl_mode: Entity<SelectState<Vec<Choice<SslMode>>>>,
     environment: Entity<SelectState<Vec<Choice<Environment>>>>,
     remember_password: bool,
@@ -97,6 +131,10 @@ pub struct ConnectionManager {
     /// SSH password or key passphrase.
     ssh_secret: Entity<InputState>,
     ssh_key_path: Entity<InputState>,
+    /// Session limits, in seconds (blank = default, `0` = off).
+    statement_timeout: Entity<InputState>,
+    lock_timeout: Entity<InputState>,
+    idle_tx_timeout: Entity<InputState>,
     /// Extra options of the loaded connection, kept as-is on save.
     options: std::collections::BTreeMap<String, String>,
     confirm_delete: bool,
@@ -118,7 +156,7 @@ impl ConnectionManager {
         };
         let kind = cx.new(|cx| {
             SelectState::new(
-                choices(&DriverKind::ALL),
+                DriverKind::ALL.iter().map(|k| KindChoice(*k)).collect(),
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -159,7 +197,7 @@ impl ConnectionManager {
             cx.subscribe_in(
                 &kind,
                 window,
-                |this, _, event: &SelectEvent<Vec<Choice<DriverKind>>>, window, cx| {
+                |this, _, event: &SelectEvent<Vec<KindChoice>>, window, cx| {
                     if let SelectEvent::Confirm(Some(kind)) = event {
                         this.on_kind_changed(*kind, window, cx);
                     }
@@ -197,6 +235,9 @@ impl ConnectionManager {
             ssh_auth,
             ssh_secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             ssh_key_path: input("~/.ssh/id_ed25519", window, cx),
+            statement_timeout: input("none", window, cx),
+            lock_timeout: input("Production: 10", window, cx),
+            idle_tx_timeout: input("Production: 900", window, cx),
             options: Default::default(),
             confirm_delete: false,
             status: Status::None,
@@ -327,6 +368,21 @@ impl ConnectionManager {
             s.set_selected_index(index_of(&SshAuth::ALL, &ssh.auth), window, cx)
         });
         self.options = c.options.clone();
+        for (input, key) in [
+            (&self.statement_timeout, tabula_core::OPT_STATEMENT_TIMEOUT),
+            (&self.lock_timeout, tabula_core::OPT_LOCK_TIMEOUT),
+            (
+                &self.idle_tx_timeout,
+                tabula_core::OPT_IDLE_IN_TRANSACTION_TIMEOUT,
+            ),
+        ] {
+            set(
+                input,
+                c.option(key).unwrap_or_default().to_owned(),
+                window,
+                cx,
+            );
+        }
         self.confirm_delete = false;
         self.update_placeholders(c.kind, c.remember_password && !c.id.is_empty(), window, cx);
     }
@@ -466,6 +522,33 @@ impl ConnectionManager {
         c.read_only = self.read_only;
         c.show_all_databases = self.show_all_databases;
         c.options = self.options.clone();
+        for (input, key, what) in [
+            (
+                &self.statement_timeout,
+                tabula_core::OPT_STATEMENT_TIMEOUT,
+                "Statement timeout",
+            ),
+            (
+                &self.lock_timeout,
+                tabula_core::OPT_LOCK_TIMEOUT,
+                "Lock timeout",
+            ),
+            (
+                &self.idle_tx_timeout,
+                tabula_core::OPT_IDLE_IN_TRANSACTION_TIMEOUT,
+                "Idle transaction timeout",
+            ),
+        ] {
+            let value = text(input);
+            if value.is_empty() {
+                c.options.remove(key);
+            } else {
+                value
+                    .parse::<u32>()
+                    .map_err(|_| format!("{what}: enter whole seconds (0 = off)"))?;
+                c.options.insert(key.to_owned(), value);
+            }
+        }
         if self.ssh_enabled && kind.is_networked() {
             let auth = self.selected_ssh_auth(cx);
             let port = text(&self.ssh_port);
@@ -650,6 +733,7 @@ impl ConnectionManager {
                             .flex_shrink_0()
                             .when_some(dot, |this, color| this.bg(color)),
                     )
+                    .child(crate::assets::driver_icon(c.kind).size_4().flex_shrink_0())
                     .child(
                         v_flex()
                             .min_w_0()
@@ -915,6 +999,38 @@ impl ConnectionManager {
                     }))
                     .into_any_element(),
             ))
+            .when(kind.is_networked(), |this| {
+                let seconds = |input: &Entity<InputState>| {
+                    div()
+                        .w(px(140.))
+                        .child(Input::new(input).small())
+                        .into_any_element()
+                };
+                this.child(field(
+                    "Statement timeout (s)",
+                    seconds(&self.statement_timeout),
+                ))
+                .child(field("Lock timeout (s)", seconds(&self.lock_timeout)))
+                .when(kind == DriverKind::Postgres, |this| {
+                    this.child(field(
+                        "Idle in transaction (s)",
+                        seconds(&self.idle_tx_timeout),
+                    ))
+                })
+                .child(field(
+                    "",
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "Server-side limits for every session. Blank uses the default \
+                                 (Production: lock 10 s, idle transaction 15 min); 0 turns a \
+                                 limit off. The lock timeout stops an ALTER from queuing behind \
+                                 a lock and stalling the application.",
+                        )
+                        .into_any_element(),
+                ))
+            })
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -966,11 +1082,14 @@ impl ConnectionManager {
 }
 
 impl Render for ConnectionManager {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let load_error = self.connections.read(cx).load_error.clone();
+        // Leave room for the dialog's margins and title, so the action row
+        // stays on screen in a small window.
+        let height = (window.viewport_size().height - px(180.)).clamp(px(320.), px(620.));
         v_flex()
             .w_full()
-            .h(px(620.))
+            .h(height)
             .when_some(load_error, |this, e| {
                 this.child(
                     div()

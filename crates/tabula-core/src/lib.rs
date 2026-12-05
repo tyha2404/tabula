@@ -5,9 +5,13 @@
 mod config;
 mod driver;
 mod error;
+pub mod structured;
 mod value;
 
-pub use config::{ConnectionConfig, DriverKind, Environment, SshAuth, SshConfig, SslMode};
+pub use config::{
+    ConnectionConfig, DriverKind, Environment, OPT_IDLE_IN_TRANSACTION_TIMEOUT, OPT_LOCK_TIMEOUT,
+    OPT_STATEMENT_TIMEOUT, SessionTimeouts, SshAuth, SshConfig, SslMode,
+};
 pub use driver::{
     CancelHandle, Column, ColumnInfo, Connection, Driver, ForeignKeyInfo, ForeignKeyRef,
     QueryEvent, QueryStream, Row, TableInfo, TableKind,

@@ -388,3 +388,96 @@ async fn lists_composite_foreign_keys() {
     let Some(conn) = connect().await else { return };
     check_foreign_keys(&*conn, "tdrv_my").await;
 }
+
+#[tokio::test]
+async fn json_filters_run_on_the_server() {
+    use tabula_sql::{ColumnFilterSpec, Dialect, FilterOp, build_table_query};
+    let Some(conn) = connect().await else { return };
+    run(&*conn, "DROP TABLE IF EXISTS jf", 10).await.unwrap();
+    run(&*conn, "CREATE TABLE jf (id int, doc json)", 10)
+        .await
+        .unwrap();
+    run(
+        &*conn,
+        r#"INSERT INTO jf VALUES (1, '{"a":{"b":[1,2]},"k":"v"}'), (2, '["x", 3]')"#,
+        10,
+    )
+    .await
+    .unwrap();
+    let ids = |op: FilterOp, value: &str| {
+        let sql = build_table_query(
+            Dialect::MySql,
+            None,
+            "jf",
+            &[ColumnFilterSpec {
+                column: "doc".into(),
+                op,
+                value: value.into(),
+            }],
+            None,
+            None,
+            None,
+        );
+        let conn = conn.clone();
+        async move {
+            rows(&run(&*conn, &sql, 10).await.unwrap())
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(ids(FilterOp::JsonPath, "a.b.1").await, [Value::Int(1)]);
+    assert_eq!(ids(FilterOp::JsonPath, "k = v").await, [Value::Int(1)]);
+    assert_eq!(ids(FilterOp::HasItem, "x").await, [Value::Int(2)]);
+    assert_eq!(ids(FilterOp::HasItem, "3").await, [Value::Int(2)]);
+    run(&*conn, "DROP TABLE jf", 10).await.unwrap();
+}
+
+#[tokio::test]
+async fn production_sessions_get_a_lock_timeout() {
+    let Ok(url) = std::env::var(URL_VAR) else {
+        return;
+    };
+    let mut config = ConnectionConfig::from_url(&url).unwrap();
+    config.environment = tabula_core::Environment::Production;
+    let conn = common::connect(&config).await.unwrap();
+    let events = run(
+        &*conn,
+        "SELECT @@SESSION.innodb_lock_wait_timeout, @@SESSION.lock_wait_timeout",
+        10,
+    )
+    .await
+    .unwrap();
+    let row = &rows(&events)[0];
+    assert_eq!(row[0].display(), "10");
+    assert_eq!(row[1].display(), "10");
+}
+
+#[tokio::test]
+async fn terminate_ends_the_session() {
+    let Some(conn) = connect().await else { return };
+    let cancel = conn.cancel_handle();
+    let query = tokio::spawn({
+        let conn = conn.clone();
+        async move { run(&*conn, "SELECT SLEEP(30)", 10).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.terminate().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("query should end soon after terminate")
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test]
+async fn blocking_pairs_query_is_valid() {
+    let Some(conn) = connect().await else { return };
+    let sql = tabula_drivers::admin::blocking_pairs_sql(tabula_core::DriverKind::MySql).unwrap();
+    match run(&*conn, sql, 100).await {
+        Ok(_) => {}
+        // Missing `sys` privileges are fine (the monitor shows no tree);
+        // a syntax error is not.
+        Err(e) => assert!(!e.to_string().contains("syntax"), "{e}"),
+    }
+}

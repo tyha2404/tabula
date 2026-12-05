@@ -14,9 +14,14 @@ mod parser;
 mod query_builder;
 mod refactor;
 mod rewrite;
+mod selection;
 mod split;
+mod write_target;
 
-pub use ai::{AiSqlValidation, build_schema_context, validate_generated_sql};
+pub use ai::{
+    AiForeignKey, AiSqlValidation, SchemaContext, build_focused_schema_context,
+    build_schema_context, validate_generated_sql,
+};
 pub use analyze::{Analysis, StatementKind, TxControl, analyze, editable_source, source_table};
 pub use complete::{
     Catalog, ColumnMeta, Completion, Item, ItemKind, Lookup, SchemaMeta, TableMeta, complete,
@@ -38,9 +43,11 @@ pub use refactor::{
 };
 pub use rewrite::{
     ColumnFilterSpec, FilterOp, SortDirection, SortSpec, build_count_query, build_table_query,
-    rewrite_query,
+    rewrite_query, rewrite_query_keyset, split_json_filter, table_view_query,
 };
+pub use selection::partial_selection_warnings;
 pub use split::{Statement, split, statement_at};
+pub use write_target::{WriteKind, WriteTarget, write_target};
 
 /// SQL flavor, which changes quoting, comments and statement delimiters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

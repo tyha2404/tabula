@@ -2,7 +2,11 @@
 //! another saved connection, a developer URL, or a snapshot file — plus
 //! shared bits (progress tracking, row grids, file prompts).
 
+use crate::pick;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -57,6 +61,14 @@ impl Endpoint {
 
     pub fn dialect(&self) -> Dialect {
         dialect_of(self.kind())
+    }
+
+    pub fn is_production(&self) -> bool {
+        let environment = match self {
+            Endpoint::Current(s) => s.environment,
+            Endpoint::Config { config, .. } => config.environment,
+        };
+        environment == tabula_core::Environment::Production
     }
 
     pub fn label(&self) -> String {
@@ -164,6 +176,7 @@ pub struct EndpointPicker {
     pub table: Option<Entity<InputState>>,
     pub snapshot: Option<Entity<InputState>>,
     id: &'static str,
+    names: NamesCache,
 }
 
 impl EndpointPicker {
@@ -205,6 +218,7 @@ impl EndpointPicker {
             table,
             snapshot,
             id,
+            names: NamesCache::default(),
         }
     }
 
@@ -229,30 +243,7 @@ impl EndpointPicker {
                 return Ok(Resolved::Snapshot(PathBuf::from(path)));
             }
             EndpointId::Current => Endpoint::Current(self.ctx.source.clone()),
-            EndpointId::Saved(id) => {
-                let store = Connections::load();
-                let config = store
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| "The saved connection no longer exists.".to_string())?;
-                if config.kind.is_networked() && !config.remember_password {
-                    return Err(format!(
-                        "“{}” does not remember its password: connect to it once from the \
-                         toolbar with “Save password”.",
-                        config.display_name()
-                    ));
-                }
-                Endpoint::Config {
-                    config: Box::new(config),
-                    secrets: Some(store.secrets()),
-                    trust: settings(cx).ssh.trust_new_hosts,
-                }
-            }
-            EndpointId::Url(url) => Endpoint::Config {
-                config: Box::new(ConnectionConfig::from_url(&url).map_err(|e| e.to_string())?),
-                secrets: None,
-                trust: settings(cx).ssh.trust_new_hosts,
-            },
+            other => config_endpoint(&other, cx)?,
         };
         let database = Some(text(&self.database)).filter(|s| !s.is_empty());
         let mut schema = text(&self.schema);
@@ -284,11 +275,76 @@ impl EndpointPicker {
             .child(div().w(px(56.)).text_sm().font_semibold().child(label))
             .child(div().w(px(220.)).child(Select::new(&self.select).small()))
             .when(!snapshot, |this| {
-                this.child(div().w(px(130.)).child(Input::new(&self.database).small()))
-                    .child(div().w(px(120.)).child(Input::new(&self.schema).small()))
-                    .when_some(self.table.as_ref(), |this, t| {
-                        this.child(div().w(px(150.)).child(Input::new(t).small()))
-                    })
+                // Names of the current connection come from its loaded
+                // metadata; another connection is asked in the background.
+                let current = self
+                    .select
+                    .read(cx)
+                    .selected_value()
+                    .is_none_or(|v| *v == EndpointId::Current);
+                let pick = |source: pick::Source, key: fn(Option<String>, String) -> NamesKey| {
+                    if current {
+                        return source;
+                    }
+                    let (select, database, schema, cache) = (
+                        self.select.clone(),
+                        self.database.clone(),
+                        self.schema.clone(),
+                        self.names.clone(),
+                    );
+                    let remote: pick::Source = std::rc::Rc::new(move |cx: &mut App| {
+                        let Some(id) = select.read(cx).selected_value().cloned() else {
+                            return pick::Options::Loading;
+                        };
+                        let endpoint = match config_endpoint(&id, cx) {
+                            Ok(e) => e,
+                            Err(why) => return pick::Options::Unavailable(why),
+                        };
+                        let db = Some(database.read(cx).value().trim().to_owned())
+                            .filter(|d| !d.is_empty());
+                        let schema = schema.read(cx).value().trim().to_owned();
+                        if matches!(key(None, String::new()), NamesKey::Tables(..))
+                            && schema.is_empty()
+                        {
+                            return pick::Options::Unavailable("Pick a schema first".into());
+                        }
+                        remote_names(&cache, endpoint, format!("{id:?}"), key(db, schema), cx)
+                    });
+                    remote
+                };
+                this.child(pick::field(
+                    SharedString::from(format!("{id}-db-pick")),
+                    &self.database,
+                    130.,
+                    "Pick a database",
+                    pick(pick::databases(&self.ctx), |_, _| NamesKey::Databases),
+                ))
+                .child(pick::field(
+                    SharedString::from(format!("{id}-schema-pick")),
+                    &self.schema,
+                    120.,
+                    "Pick a schema",
+                    pick(
+                        pick::schemas(&self.ctx, Some(self.database.clone())),
+                        |db, _| NamesKey::Schemas(db),
+                    ),
+                ))
+                .when_some(self.table.as_ref(), |this, t| {
+                    this.child(pick::field(
+                        SharedString::from(format!("{id}-table-pick")),
+                        t,
+                        150.,
+                        "Pick a table",
+                        pick(
+                            pick::tables(
+                                &self.ctx,
+                                Some(self.database.clone()),
+                                self.schema.clone(),
+                            ),
+                            NamesKey::Tables,
+                        ),
+                    ))
+                })
             })
             .when_some(self.snapshot.as_ref().filter(|_| snapshot), |this, s| {
                 let target = s.clone();
@@ -305,6 +361,119 @@ impl EndpointPicker {
             })
             .into_any_element()
     }
+}
+
+/// The endpoint of a saved connection or a URL (not the current connection
+/// or a snapshot).
+fn config_endpoint(id: &EndpointId, cx: &App) -> Result<Endpoint, String> {
+    Ok(match id.clone() {
+        EndpointId::Saved(id) => {
+            let store = Connections::load();
+            let config = store
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "The saved connection no longer exists.".to_string())?;
+            if config.kind.is_networked() && !config.remember_password {
+                return Err(format!(
+                    "“{}” does not remember its password: connect to it once from the \
+                     toolbar with “Save password”.",
+                    config.display_name()
+                ));
+            }
+            Endpoint::Config {
+                config: Box::new(config),
+                secrets: Some(store.secrets()),
+                trust: settings(cx).ssh.trust_new_hosts,
+            }
+        }
+        EndpointId::Url(url) => Endpoint::Config {
+            config: Box::new(ConnectionConfig::from_url(&url).map_err(|e| e.to_string())?),
+            secrets: None,
+            trust: settings(cx).ssh.trust_new_hosts,
+        },
+        EndpointId::Current | EndpointId::Snapshot => {
+            return Err("not another connection".into());
+        }
+    })
+}
+
+/// Which names of another connection a menu lists.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NamesKey {
+    Databases,
+    Schemas(Option<String>),
+    Tables(Option<String>, String),
+}
+
+enum Names {
+    Loading,
+    Ready(Vec<String>),
+    Failed,
+}
+
+/// Names listed on other connections, loaded once (in the background) per
+/// connection, database and schema, so their menus can offer them too.
+type NamesCache = Rc<RefCell<HashMap<(String, NamesKey), Names>>>;
+
+fn remote_names(
+    cache: &NamesCache,
+    endpoint: Endpoint,
+    endpoint_key: String,
+    key: NamesKey,
+    cx: &mut App,
+) -> pick::Options {
+    let full = (endpoint_key, key.clone());
+    match cache.borrow().get(&full) {
+        Some(Names::Ready(names)) => return pick::Options::plain(names.clone()),
+        Some(Names::Loading) => return pick::Options::Loading,
+        Some(Names::Failed) => {
+            return pick::Options::Unavailable("Could not list names on that connection".into());
+        }
+        None => {}
+    }
+    cache.borrow_mut().insert(full.clone(), Names::Loading);
+    let cache = cache.clone();
+    cx.spawn(async move |_| {
+        let listed = crate::runtime::run(async move {
+            let database = match &key {
+                NamesKey::Databases => None,
+                NamesKey::Schemas(db) | NamesKey::Tables(db, _) => db.clone(),
+            };
+            let opened = endpoint.open(database).await?;
+            Ok(match &key {
+                // MySQL has no separate catalogs: its databases are the
+                // schemas.
+                NamesKey::Databases => match opened.conn.list_databases().await? {
+                    names if names.is_empty() => opened.conn.list_schemas().await?,
+                    names => names,
+                },
+                NamesKey::Schemas(_) => opened.conn.list_schemas().await?,
+                NamesKey::Tables(_, schema) => opened
+                    .conn
+                    .list_tables(schema)
+                    .await?
+                    .into_iter()
+                    .map(|t| t.name)
+                    .collect(),
+            })
+        })
+        .await;
+        let state = match listed {
+            Ok(mut names) => {
+                if !matches!(full.1, NamesKey::Tables(..)) {
+                    names.sort_by_key(|n| pick::is_system_schema(n));
+                }
+                Names::Ready(names)
+            }
+            Err(e) => {
+                tracing::info!("listing names: {e}");
+                Names::Failed
+            }
+        };
+        cache.borrow_mut().insert(full, state);
+    })
+    .detach();
+    pick::Options::Loading
 }
 
 /// Database and schema the current connection works in.

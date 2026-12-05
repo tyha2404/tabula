@@ -32,7 +32,8 @@ use crate::column_filter::ColumnFilterEditor;
 use crate::edit::{Change, ChangeKind, EditTarget, PendingEdits, Resolve, edit_text};
 use crate::grid::{ColumnFilter, FilterOp, ResultData};
 use crate::metadata::{MetaStatus, Metadata};
-use crate::{CancelCellEdit, CopySelection, EditCell, SubmitEdits};
+use crate::{CancelCellEdit, CopySelection, EditCell, PasteRows, SubmitEdits};
+use gpui_kit::component::tooltip::Tooltip;
 
 /// Grids kept per run; later result sets are summarized in the log only.
 const MAX_RESULT_SETS: usize = 30;
@@ -67,6 +68,40 @@ pub struct ResultDelegate {
     filter_editor: Entity<ColumnFilterEditor>,
     /// Column whose filter popup is open.
     pub(crate) filter_open: Option<usize>,
+    /// Key / foreign key / NOT NULL marks of each column (editable results).
+    marks: Vec<ColumnMark>,
+}
+
+/// What the header says about a column of the edited table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ColumnMark {
+    pub key: bool,
+    /// `schema.table` the column references.
+    pub references: Option<String>,
+    pub required: bool,
+}
+
+/// Marks of the result columns named `columns` (table column names) of
+/// `table`, with the foreign keys going out of it.
+pub(crate) fn column_marks(
+    columns: &[String],
+    table: Option<&tabula_sql::TableMeta>,
+    foreign_keys: &[tabula_core::ForeignKeyInfo],
+) -> Vec<ColumnMark> {
+    columns
+        .iter()
+        .map(|name| {
+            let meta = table.and_then(|t| t.columns.iter().find(|c| &c.name == name));
+            ColumnMark {
+                key: meta.is_some_and(|c| c.primary_key),
+                references: foreign_keys
+                    .iter()
+                    .find(|fk| &fk.source_column == name)
+                    .map(|fk| format!("{}.{}", fk.target_schema, fk.target_table)),
+                required: meta.is_some_and(|c| !c.nullable && !c.primary_key),
+            }
+        })
+        .collect()
 }
 
 /// A visible grid row: a fetched row (by data index) or a new one.
@@ -105,6 +140,27 @@ impl ResultDelegate {
 }
 
 impl TableDelegate for ResultDelegate {
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let text = if self.data.is_filtered() {
+            "No rows match the filter. Clear it to see every row."
+        } else {
+            "The query returned no rows."
+        };
+        v_flex()
+            .size_full()
+            .justify_center()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::Inbox).size_8())
+            .child(text)
+    }
+
     fn columns_count(&self, _: &App) -> usize {
         self.data.columns.len()
     }
@@ -168,46 +224,96 @@ impl TableDelegate for ResultDelegate {
         let table = cx.entity().downgrade();
         let editor = self.filter_editor.clone();
         let content_editor = editor.clone();
+        let mark = self.marks.get(col_ix).cloned().unwrap_or_default();
+        let name_tip = match &mark.references {
+            Some(target) => format!("{} → {target}", col.name),
+            None => col.name.clone(),
+        };
+        // Name on top (bold, full colour), type below (small, faint); the
+        // filter button only shows on hover or while a filter is active.
         h_flex()
+            .id(("th", col_ix))
+            .group("th")
             .size_full()
             .px_2()
             .gap_1()
             .overflow_hidden()
-            .child(div().font_semibold().truncate().child(col.name.clone()))
+            .tooltip(move |window, cx| Tooltip::new(name_tip.clone()).build(window, cx))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(col.type_name.clone()),
-            )
-            .child(div().flex_1())
-            .child(
-                Popover::new(("column-filter", col_ix))
-                    .open(self.filter_open == Some(col_ix))
-                    .on_open_change(move |open, window, cx| {
-                        table
-                            .update(cx, |t, cx| {
-                                t.delegate_mut().filter_open = open.then_some(col_ix);
-                                cx.notify();
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_center()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .when(mark.key, |this| {
+                                this.child(
+                                    Icon::new(IconName::KeyRound)
+                                        .xsmall()
+                                        .text_color(theme.warning),
+                                )
                             })
-                            .ok();
-                        if *open {
-                            editor.update(cx, |e, cx| e.open(col_ix, window, cx));
-                        }
-                    })
-                    .trigger(
-                        Button::new(("filter-button", col_ix))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::Funnel).text_color(funnel_color))
-                            .tooltip(if active {
-                                "Column filter (active)"
-                            } else {
-                                "Filter this column"
+                            .when(mark.references.is_some(), |this| {
+                                this.child(
+                                    Icon::new(IconName::ArrowUpRight)
+                                        .xsmall()
+                                        .text_color(theme.info),
+                                )
+                            })
+                            .child(div().min_w_0().truncate().child(col.name.clone()))
+                            .when(mark.required, |this| {
+                                this.child(div().text_color(theme.danger).child("*"))
                             }),
                     )
-                    .content(move |_, _, _| content_editor.clone()),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground.opacity(0.8))
+                            .truncate()
+                            .child(match &mark.references {
+                                Some(target) => format!("{} → {target}", col.type_name),
+                                None => col.type_name.clone(),
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(!active, |this| {
+                        this.invisible().group_hover("th", |s| s.visible())
+                    })
+                    .child(
+                        Popover::new(("column-filter", col_ix))
+                            .open(self.filter_open == Some(col_ix))
+                            .on_open_change(move |open, window, cx| {
+                                table
+                                    .update(cx, |t, cx| {
+                                        t.delegate_mut().filter_open = open.then_some(col_ix);
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                if *open {
+                                    editor.update(cx, |e, cx| e.open(col_ix, window, cx));
+                                }
+                            })
+                            .trigger(
+                                Button::new(("filter-button", col_ix))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Funnel).text_color(funnel_color))
+                                    .tooltip(if active {
+                                        "Column filter (active)"
+                                    } else {
+                                        "Filter this column"
+                                    }),
+                            )
+                            .content(move |_, _, _| content_editor.clone()),
+                    ),
             )
     }
 
@@ -232,6 +338,7 @@ impl TableDelegate for ResultDelegate {
         }
         let theme = cx.theme();
         // (text, is a placeholder like NULL, right-aligned)
+        let mut tone = None;
         let (mut text, placeholder, numeric, edited, row_state) = match self.row_ref(row_ix) {
             RowRef::Data(ix) => {
                 let deleted = self.pending.deletes.contains(&ix);
@@ -241,8 +348,20 @@ impl TableDelegate for ResultDelegate {
                     Some(Some(t)) => (t.clone(), false, false, true, state),
                     None => {
                         let v = &self.data.data_row(ix)[col_ix];
+                        tone = match v {
+                            Value::Bool(true) => Some(theme.success),
+                            Value::Bool(false) => Some(theme.danger),
+                            Value::Json(_) => Some(theme.info),
+                            _ => None,
+                        };
+                        let shown = match v {
+                            // One line of JSON, whatever the stored layout.
+                            Value::Json(j) => tabula_core::structured::compact_json(j)
+                                .unwrap_or_else(|| j.clone()),
+                            v => v.display().into_owned(),
+                        };
                         (
-                            v.display().into_owned(),
+                            shown,
                             matches!(v, Value::Null | Value::Unsupported(_)),
                             v.is_numeric(),
                             false,
@@ -280,6 +399,9 @@ impl TableDelegate for ResultDelegate {
                     .min_w_0()
                     .truncate()
                     .when(deleted, |this| this.line_through())
+                    .when_some(tone.filter(|_| !placeholder), |this, color| {
+                        this.text_color(color)
+                    })
                     .when(placeholder, |this| {
                         this.italic().text_color(theme.muted_foreground)
                     })
@@ -378,6 +500,9 @@ fn edit_menu(
     }))
     .item(item("Set NULL", |p, s, _, w, cx| p.set_null(s, w, cx)))
     .item(item("Add row", |p, s, _, w, cx| p.add_row(s, w, cx)))
+    .item(item("Paste rows from clipboard", |p, s, _, w, cx| {
+        p.paste_rows(s, w, cx)
+    }))
     .item(item("Duplicate row", |p, s, r, _, cx| {
         p.duplicate_row(s, r, cx)
     }))
@@ -452,9 +577,27 @@ struct ServerPaging {
     total_rows: Option<u64>,
     sort: Option<(usize, bool)>,
     filters: BTreeMap<usize, ColumnFilter>,
+    /// Primary-key columns of the result, when known: without a user sort,
+    /// pages are then fetched by key ("seek") instead of `OFFSET`.
+    key_columns: Option<Vec<String>>,
+    /// `cursors[p]`: last key of page `p`, where page `p + 1` starts.
+    cursors: Vec<Vec<String>>,
 }
 
 impl ServerPaging {
+    /// Key to start the current page after, if keyset paging applies
+    /// (`Some(None)` for the first page).
+    fn keyset_after(&self) -> Option<Option<&[String]>> {
+        self.key_columns.as_ref()?;
+        if self.sort.is_some() {
+            return None;
+        }
+        match self.page {
+            0 => Some(None),
+            p => self.cursors.get(p - 1).map(|c| Some(c.as_slice())),
+        }
+    }
+
     fn pages(&self) -> Option<usize> {
         self.total_rows
             .map(|t| (t as usize).div_ceil(self.page_size).max(1))
@@ -466,6 +609,7 @@ pub enum ResultsEvent {
     Submit {
         set_ix: usize,
         table: String,
+        target: crate::edit::EditTarget,
         changes: Vec<Change>,
     },
     /// Reload a result set from the server with rewritten SQL (pagination/filter/sort).
@@ -499,6 +643,13 @@ pub struct ResultsPanel {
     show_value: bool,
     viewer: Entity<EditorState>,
     viewer_title: SharedString,
+    /// The cell shown in the value panel, when one cell is selected.
+    viewer_cell: Option<ViewerCell>,
+    /// Folded paths of the JSON tree.
+    viewer_folded: std::collections::HashSet<String>,
+    /// Show structured values as text instead of a tree.
+    viewer_text_mode: bool,
+    viewer_error: Option<SharedString>,
     metadata: Entity<Metadata>,
     /// Schema for unqualified table names (MySQL console on another database).
     default_schema: Option<String>,
@@ -519,6 +670,93 @@ pub struct ResultsPanel {
     /// The open cell context menu, where it is shown.
     cell_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     _metadata_subscription: Subscription,
+}
+
+/// What the value panel knows about its cell.
+#[derive(Debug, Clone)]
+struct ViewerCell {
+    set_ix: usize,
+    row: usize,
+    col: usize,
+    kind: ViewerKind,
+    /// Parsed document (JSON, or an array as a JSON array) for the tree.
+    tree: Option<serde_json::Value>,
+    editable: bool,
+    /// Column type, for the quick-value buttons.
+    type_name: String,
+}
+
+/// One-click values offered for a column type: (label, value to stage).
+/// `None` stages SQL NULL.
+fn quick_values(type_name: &str, dialect: Dialect) -> Vec<(&'static str, Option<String>)> {
+    let ty = type_name.to_ascii_lowercase();
+    let mut out: Vec<(&'static str, Option<String>)> = Vec::new();
+    if ty.starts_with("bool") || ty == "tinyint(1)" {
+        let (t, f) = if dialect == Dialect::MySql {
+            ("1", "0")
+        } else {
+            ("true", "false")
+        };
+        out.push(("true", Some(t.into())));
+        out.push(("false", Some(f.into())));
+    }
+    let now = chrono::Local::now();
+    if ty.starts_with("timestamp") || ty.starts_with("datetime") {
+        out.push(("Now", Some(now.format("%Y-%m-%d %H:%M:%S").to_string())));
+    } else if ty == "date" {
+        out.push(("Today", Some(now.format("%Y-%m-%d").to_string())));
+    } else if ty.starts_with("time") {
+        out.push(("Now", Some(now.format("%H:%M:%S").to_string())));
+    }
+    if ty == "uuid" {
+        out.push(("New UUID", Some(uuid::Uuid::new_v4().to_string())));
+    }
+    out.push(("NULL", None));
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerKind {
+    Plain,
+    Json,
+    Array,
+}
+
+/// Kind of a column for the value panel, from its type and a sample value.
+fn viewer_kind(type_name: &str, value: &Value) -> ViewerKind {
+    let ty = type_name.to_ascii_lowercase();
+    if matches!(value, Value::Json(_)) || ty.contains("json") {
+        ViewerKind::Json
+    } else if ty.starts_with('_') || ty.ends_with("[]") {
+        ViewerKind::Array
+    } else {
+        ViewerKind::Plain
+    }
+}
+
+/// The value to stage for a structured cell's text, or why it is invalid.
+/// An array accepts PostgreSQL's `{a,b}` syntax or a JSON array.
+fn structured_input(kind: ViewerKind, text: &str) -> Result<String, String> {
+    use tabula_core::structured::{parse_pg_array, pg_array_literal};
+    let trimmed = text.trim();
+    match kind {
+        ViewerKind::Plain => Ok(text.to_owned()),
+        _ if trimmed.is_empty() => Ok(String::new()),
+        ViewerKind::Json => serde_json::from_str::<serde_json::Value>(trimmed)
+            .map(|_| trimmed.to_owned())
+            .map_err(|e| format!("Not valid JSON: {e}")),
+        ViewerKind::Array if trimmed.starts_with('[') => {
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .and_then(|j| pg_array_literal(&j))
+                .ok_or_else(|| "Not a valid JSON array.".to_owned())
+        }
+        ViewerKind::Array => parse_pg_array(trimmed)
+            .map(|_| trimmed.to_owned())
+            .ok_or_else(|| {
+                "Write the array as {a,b,c} or as a JSON array [\"a\",\"b\"].".to_owned()
+            }),
+    }
 }
 
 impl ResultsPanel {
@@ -547,6 +785,10 @@ impl ResultsPanel {
             show_value: false,
             viewer,
             viewer_title: "Select a cell".into(),
+            viewer_cell: None,
+            viewer_folded: Default::default(),
+            viewer_text_mode: false,
+            viewer_error: None,
             metadata,
             default_schema: None,
             read_only: false,
@@ -724,6 +966,7 @@ impl ResultsPanel {
             let delegate = ResultDelegate {
                 data: ResultData::new(columns),
                 widths: Vec::new(),
+                marks: Vec::new(),
                 panel,
                 set_ix,
                 pending: PendingEdits::default(),
@@ -874,6 +1117,14 @@ impl ResultsPanel {
         for entry in &mut self.log {
             if matches!(entry.status, LogStatus::Running) {
                 entry.status = LogStatus::Cancelled;
+            }
+        }
+        // A result that never got its Done (cancelled, force-stopped) must
+        // not keep saying "Running…".
+        for set in &mut self.sets {
+            if set.summary.is_none() {
+                let rows = set.table.read(cx).delegate().data.len();
+                set.summary = Some(format!("Stopped · {rows} rows").into());
             }
         }
         cx.notify();
@@ -1384,7 +1635,7 @@ impl ResultsPanel {
                 .children(chips)
                 .child(
                     Button::new("clear-filters")
-                        .xsmall()
+                        .small()
                         .ghost()
                         .label("Clear all")
                         .on_click(
@@ -1456,9 +1707,35 @@ impl ResultsPanel {
                 .update(cx, |m, cx| m.ensure_schema(&schema, cx));
         }
         let editable = matches!(edit, Editability::Editable(_));
+        let marks = match &edit {
+            Editability::Editable(target) => {
+                let meta = self.metadata.read(cx);
+                let catalog = meta.catalog();
+                let schema = target
+                    .schema
+                    .clone()
+                    .or_else(|| self.default_schema.clone())
+                    .or_else(|| catalog.default_schema.clone())
+                    .unwrap_or_default();
+                let table = catalog
+                    .schema(&schema)
+                    .and_then(|s| s.tables.as_ref())
+                    .and_then(|t| t.iter().find(|t| t.name == target.table));
+                let outgoing: Vec<_> = meta
+                    .table_foreign_keys(&schema, &target.table)
+                    .0
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                column_marks(&target.columns, table, &outgoing)
+            }
+            _ => Vec::new(),
+        };
         self.sets[set_ix].edit = edit;
         self.sets[set_ix].table.update(cx, |t, cx| {
-            t.delegate_mut().editable = editable;
+            let d = t.delegate_mut();
+            d.editable = editable;
+            d.marks = marks;
             cx.notify();
         });
         cx.notify();
@@ -1491,6 +1768,25 @@ impl ResultsPanel {
             }
             (row_ref, d.current_text(row, col), d.cell_input.clone())
         };
+        // JSON and arrays are edited in the value panel, with room and checks.
+        let structured = {
+            let d = table.read(cx).delegate();
+            let sample = match row_ref {
+                RowRef::Data(ix) => d.data.data_row(ix)[col].clone(),
+                RowRef::New(_) => Value::Null,
+            };
+            viewer_kind(&d.data.columns[col].type_name, &sample) != ViewerKind::Plain
+        };
+        if structured {
+            self.show_value = true;
+            self.viewer_text_mode = true;
+            self.update_viewer(set_ix, window, cx);
+            let viewer = self.viewer.clone();
+            window.on_next_frame(move |window, cx| {
+                viewer.update(cx, |e, cx| e.focus(window, cx));
+            });
+            return;
+        }
         table.update(cx, |t, cx| {
             let d = t.delegate_mut();
             d.editing = Some((row_ref, col));
@@ -1674,6 +1970,73 @@ impl ResultsPanel {
         cx.notify();
     }
 
+    /// Stage the clipboard's tab-separated rows (from a spreadsheet or
+    /// another grid) as new rows; nothing is written until Submit.
+    fn paste_rows(&mut self, set_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_edit(set_ix) {
+            window.push_notification(
+                Notification::warning(
+                    "Rows can be pasted only into an editable result: a plain SELECT \
+                     from one table with a primary key.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            window.push_notification(Notification::warning("The clipboard has no text."), cx);
+            return;
+        };
+        let columns = self.sets[set_ix]
+            .table
+            .read(cx)
+            .delegate()
+            .data
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        let pasted = match tabula_transfer::parse_pasted_rows(&text, &columns) {
+            Ok(p) => p,
+            Err(e) => {
+                window.push_notification(Notification::error(e.to_string()), cx);
+                return;
+            }
+        };
+        let count = pasted.rows.len();
+        self.sets[set_ix].table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            d.editing = None;
+            for row in pasted.rows {
+                let mut cells: Vec<Option<Option<String>>> = vec![None; columns.len()];
+                for (c, cell) in row.into_iter().enumerate() {
+                    cells[c] = match cell {
+                        tabula_transfer::PastedCell::Default => None,
+                        tabula_transfer::PastedCell::Null => Some(None),
+                        tabula_transfer::PastedCell::Text(s) => Some(Some(s)),
+                    };
+                }
+                d.pending.inserts.push(cells);
+            }
+            let last = d.data.visible_len() + d.pending.inserts.len() - 1;
+            t.refresh(cx);
+            t.scroll_to_row(last, cx);
+            t.set_selected_cell(last, 0, cx);
+        });
+        let header = if pasted.skipped_header {
+            " (header line skipped)"
+        } else {
+            ""
+        };
+        window.push_notification(
+            Notification::info(format!(
+                "{count} row(s) staged{header}. Preview the SQL, then Submit to save."
+            )),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn toggle_delete_row(&mut self, set_ix: usize, row: usize, cx: &mut Context<Self>) {
         if !self.can_edit(set_ix) {
             return;
@@ -1729,20 +2092,25 @@ impl ResultsPanel {
     }
 
     /// Statements that save the staged changes of a result set.
-    fn changes(&mut self, set_ix: usize, cx: &mut Context<Self>) -> Option<(String, Vec<Change>)> {
+    fn changes(
+        &mut self,
+        set_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<(crate::edit::EditTarget, Vec<Change>)> {
         self.finish_editing(set_ix, cx);
         let Editability::Editable(target) = &self.sets[set_ix].edit else {
             return None;
         };
         let d = self.sets[set_ix].table.read(cx).delegate();
         let changes = target.changes(&d.pending, |ix| d.data.data_row(ix));
-        (!changes.is_empty()).then(|| (target.table.clone(), changes))
+        (!changes.is_empty()).then(|| (target.clone(), changes))
     }
 
     fn preview(&mut self, set_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((table, changes)) = self.changes(set_ix, cx) else {
+        let Some((target, changes)) = self.changes(set_ix, cx) else {
             return;
         };
+        let table = target.table;
         let text = changes
             .iter()
             .map(|c| format!("{};", c.sql))
@@ -1783,16 +2151,26 @@ impl ResultsPanel {
         if self.saving {
             return;
         }
-        let Some((table, changes)) = self.changes(set_ix, cx) else {
+        let Some((target, changes)) = self.changes(set_ix, cx) else {
             return;
         };
         self.saving = true;
         cx.emit(ResultsEvent::Submit {
             set_ix,
-            table,
+            table: target.table.clone(),
+            target,
             changes,
         });
         cx.notify();
+    }
+
+    /// Metadata the console uses to find a table's primary key, and the
+    /// schema unqualified names resolve to.
+    pub fn catalog_info(&self, cx: &App) -> (std::sync::Arc<tabula_sql::Catalog>, Option<String>) {
+        (
+            self.metadata.read(cx).catalog(),
+            self.default_schema.clone(),
+        )
     }
 
     /// The console saved the changes: show the rows as stored.
@@ -1862,20 +2240,51 @@ impl ResultsPanel {
             cx.notify();
             return;
         }
+        let can_edit = self.can_edit(set_ix);
         let table = self.sets[set_ix].table.read(cx);
-        let data = &table.delegate().data;
-        let fetched = data.visible_len();
+        let d = table.delegate();
+        let data = &d.data;
+        let rows = data.visible_len() + d.pending.inserts.len();
+        let mut cell = None;
         let (title, text): (String, String) = match table.selection() {
-            TableSelection::Cell(r, _) | TableSelection::Row(r) if r >= fetched => {
-                ("New row".into(), String::new())
-            }
-            TableSelection::Cell(r, c) => {
+            TableSelection::Cell(r, c) if r < rows => {
                 let col = &data.columns[c];
-                (
-                    format!("{} ({})", col.name, col.type_name),
-                    viewer_text(&data.visible_row(r)[c]),
-                )
+                let (sample, deleted) = match d.row_ref(r) {
+                    RowRef::Data(ix) => (
+                        data.data_row(ix)[c].clone(),
+                        d.pending.deletes.contains(&ix),
+                    ),
+                    RowRef::New(_) => (Value::Null, false),
+                };
+                let kind = viewer_kind(&col.type_name, &sample);
+                let raw = match d.row_ref(r) {
+                    RowRef::Data(ix) if d.pending.cell(ix, c).is_none() => match &sample {
+                        Value::Json(_) | Value::Bytes(_) => viewer_text(&sample),
+                        v => edit_text(v),
+                    },
+                    _ => d.current_text(r, c),
+                };
+                let tree = match kind {
+                    ViewerKind::Json => serde_json::from_str(&raw).ok(),
+                    ViewerKind::Array => tabula_core::structured::parse_pg_array(&raw),
+                    ViewerKind::Plain => None,
+                };
+                let text = match (kind, &tree) {
+                    (ViewerKind::Json, Some(j)) => serde_json::to_string_pretty(j).unwrap_or(raw),
+                    _ => raw,
+                };
+                cell = Some(ViewerCell {
+                    set_ix,
+                    row: r,
+                    col: c,
+                    kind,
+                    tree,
+                    editable: can_edit && !deleted && !matches!(sample, Value::Bytes(_)),
+                    type_name: col.type_name.clone(),
+                });
+                (format!("{} · {}", col.name, col.type_name), text)
             }
+            TableSelection::Row(r) if r >= data.visible_len() => ("New row".into(), String::new()),
             TableSelection::Row(r) => (
                 format!("Row {}", r + 1),
                 data.columns
@@ -1887,10 +2296,344 @@ impl ResultsPanel {
             ),
             _ => ("Select a cell".into(), String::new()),
         };
+        let same_cell = matches!(
+            (&self.viewer_cell, &cell),
+            (Some(a), Some(b)) if (a.set_ix, a.row, a.col) == (b.set_ix, b.row, b.col)
+        );
+        if !same_cell {
+            self.viewer_folded.clear();
+        }
+        let json = cell.as_ref().is_some_and(|c| c.kind == ViewerKind::Json);
+        self.viewer_error = None;
+        self.viewer_cell = cell;
         self.viewer_title = title.into();
-        self.viewer
-            .update(cx, |e, cx| e.set_value(text, window, cx));
+        self.viewer.update(cx, |e, cx| {
+            let language = if json { "json" } else { "text" };
+            if e.language_name() != language {
+                e.set_highlighter(language, cx);
+            }
+            e.set_value(text, window, cx);
+        });
         cx.notify();
+    }
+
+    /// Stage the value panel's text into its cell.
+    fn apply_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.viewer_cell.clone().filter(|c| c.editable) else {
+            return;
+        };
+        if !self.can_edit(cell.set_ix) {
+            return;
+        }
+        let text = self.viewer.read(cx).value().to_string();
+        let value = match structured_input(cell.kind, &text) {
+            Ok(v) => v,
+            Err(message) => {
+                self.viewer_error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let table = self.sets[cell.set_ix].table.clone();
+        table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let row = d.row_ref(cell.row);
+            stage(d, row, cell.col, Some(value));
+            cx.notify();
+        });
+        self.update_viewer(cell.set_ix, window, cx);
+    }
+
+    /// Stage a quick value (or NULL) into the value panel's cell.
+    fn apply_quick(&mut self, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cell) = self.viewer_cell.clone().filter(|c| c.editable) else {
+            return;
+        };
+        if !self.can_edit(cell.set_ix) {
+            return;
+        }
+        let table = self.sets[cell.set_ix].table.clone();
+        table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let row = d.row_ref(cell.row);
+            stage(d, row, cell.col, value);
+            cx.notify();
+        });
+        self.update_viewer(cell.set_ix, window, cx);
+    }
+
+    /// Re-layout the JSON in the value panel (pretty or one line).
+    fn reformat_viewer(&mut self, pretty: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.viewer.read(cx).value().to_string();
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(j) => {
+                let out = if pretty {
+                    serde_json::to_string_pretty(&j).unwrap_or(text)
+                } else {
+                    j.to_string()
+                };
+                self.viewer_error = None;
+                self.viewer.update(cx, |e, cx| e.set_value(out, window, cx));
+            }
+            Err(e) => self.viewer_error = Some(format!("Not valid JSON: {e}").into()),
+        }
+        cx.notify();
+    }
+
+    fn render_viewer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let cell = self.viewer_cell.as_ref();
+        let structured = cell.is_some_and(|c| c.kind != ViewerKind::Plain);
+        let tree = cell
+            .and_then(|c| c.tree.as_ref())
+            .filter(|_| !self.viewer_text_mode);
+        let editable = cell.is_some_and(|c| c.editable);
+        let is_json = cell.is_some_and(|c| c.kind == ViewerKind::Json);
+        v_flex()
+            .w(px(360.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(self.viewer_title.clone()),
+                    )
+                    .when(structured, |this| {
+                        this.child(
+                            Button::new("viewer-tree")
+                                .small()
+                                .ghost()
+                                .label("Tree")
+                                .selected(!self.viewer_text_mode)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.viewer_text_mode = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("viewer-text")
+                                .small()
+                                .ghost()
+                                .label("Text")
+                                .selected(self.viewer_text_mode)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.viewer_text_mode = true;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .map(|this| match tree {
+                Some(doc) => this.child(self.render_tree(doc, cx)),
+                None => this.child(
+                    div().flex_1().min_h_0().child(
+                        Editor::new(&self.viewer)
+                            .bordered(false)
+                            .readonly(!editable)
+                            .h_full(),
+                    ),
+                ),
+            })
+            .when_some(self.viewer_error.clone(), |this, message| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(message),
+                )
+            })
+            .when(cell.is_some() && (editable || is_json), |this| {
+                let in_text = tree.is_none();
+                this.child(
+                    h_flex()
+                        .px_2()
+                        .py_1()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .when(is_json && in_text, |this| {
+                            this.child(
+                                Button::new("viewer-format")
+                                    .small()
+                                    .ghost()
+                                    .label("Format")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reformat_viewer(true, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("viewer-minify")
+                                    .small()
+                                    .ghost()
+                                    .label("Minify")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reformat_viewer(false, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(editable && in_text, |this| {
+                            let quick = cell
+                                .map(|c| quick_values(&c.type_name, self.dialect))
+                                .unwrap_or_default();
+                            this.children(quick.into_iter().enumerate().map(
+                                |(ix, (label, value))| {
+                                    Button::new(("viewer-quick", ix))
+                                        .small()
+                                        .ghost()
+                                        .label(label)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_quick(value.clone(), window, cx)
+                                        }))
+                                },
+                            ))
+                        })
+                        .child(div().flex_1())
+                        .when(editable && !in_text, |this| {
+                            this.child(
+                                Button::new("viewer-edit")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Pencil)
+                                    .label("Edit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.viewer_text_mode = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(editable && in_text, |this| {
+                            this.child(
+                                Button::new("viewer-revert")
+                                    .small()
+                                    .ghost()
+                                    .label("Revert")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(c) = this.viewer_cell.clone() {
+                                            this.update_viewer(c.set_ix, window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("viewer-apply")
+                                    .small()
+                                    .primary()
+                                    .label("Apply")
+                                    .tooltip("Stage this value; Save writes it to the database")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_viewer(window, cx)
+                                    })),
+                            )
+                        }),
+                )
+            })
+    }
+
+    fn render_tree(&self, doc: &serde_json::Value, cx: &mut Context<Self>) -> impl IntoElement {
+        use tabula_core::structured::{TreeKind, tree_rows};
+        const MAX_ROWS: usize = 2000;
+        let theme = cx.theme();
+        let folded = &self.viewer_folded;
+        let rows = tree_rows(doc, &|p| folded.contains(p));
+        let total = rows.len();
+        v_flex()
+            .id("viewer-tree")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .py_1()
+            .font_family(theme.mono_font_family.clone())
+            .text_sm()
+            .children(
+                rows.into_iter()
+                    .take(MAX_ROWS)
+                    .enumerate()
+                    .map(|(ix, row)| {
+                        let color = match row.kind {
+                            TreeKind::String => theme.success,
+                            TreeKind::Number => theme.info,
+                            TreeKind::Bool => theme.warning,
+                            TreeKind::Null => theme.muted_foreground,
+                            TreeKind::Object | TreeKind::Array => theme.muted_foreground,
+                        };
+                        let open = row.children > 0 && !folded.contains(&row.path);
+                        let path = row.path.clone();
+                        h_flex()
+                            .id(("tree-row", ix))
+                            .pl(px(8. + 14. * row.depth as f32))
+                            .pr_2()
+                            .gap_1()
+                            .min_w_0()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .child(div().w(px(12.)).flex_shrink_0().when(
+                                row.children > 0,
+                                |this| {
+                                    this.child(
+                                        Icon::new(if open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                    )
+                                },
+                            ))
+                            .when(!row.key.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(format!("{}:", row.key)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_color(color)
+                                    .when(row.kind == TreeKind::Null, |this| this.italic())
+                                    .whitespace_normal()
+                                    .child(row.value),
+                            )
+                            .when(row.children > 0, |this| {
+                                this.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if !this.viewer_folded.remove(&path) {
+                                            this.viewer_folded.insert(path.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                    }),
+            )
+            .when(total > MAX_ROWS, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{} more lines; fold a branch or use Text.",
+                            total - MAX_ROWS
+                        )),
+                )
+            })
     }
 
     // ----- rendering ----------------------------------------------------------
@@ -1955,6 +2698,8 @@ impl ResultsPanel {
 
         h_flex()
             .gap_2()
+            // A narrow results pane wraps the actions instead of hiding them.
+            .flex_wrap()
             .px_2()
             .py_1()
             .border_b_1()
@@ -1962,6 +2707,7 @@ impl ResultsPanel {
             .child(
                 div()
                     .w(px(280.))
+                    .flex_shrink_0()
                     .child(Input::new(&set.filter).small().cleanable(true)),
             )
             .child(
@@ -2014,8 +2760,24 @@ impl ResultsPanel {
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
+                        .whitespace_nowrap()
                         .child(label),
                 )
+                .when(state.total_rows.is_none(), |el| {
+                    el.child(
+                        Button::new(("count-rows", set_ix))
+                            .small()
+                            .ghost()
+                            .label("Count")
+                            .tooltip(
+                                "Count every matching row (COUNT(*)). On a large table this \
+                                 scans it all",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.count_rows(set_ix, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new(("next-page", set_ix))
                         .small()
@@ -2050,6 +2812,7 @@ impl ResultsPanel {
                     .ghost()
                     .icon(IconName::Copy)
                     .label("Copy")
+                    .dropdown_caret(true)
                     .dropdown_menu(move |menu, _, _| grid_menu(menu, panel.clone(), set_ix, None)),
             )
             .child(
@@ -2058,6 +2821,7 @@ impl ResultsPanel {
                     .ghost()
                     .icon(IconName::Download)
                     .label("Export")
+                    .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, _, _| {
                         let panel = export_panel.clone();
                         menu = menu
@@ -2133,6 +2897,14 @@ impl ResultsPanel {
             }
             None => {
                 let data = &set.table.read(cx).delegate().data;
+                let key_columns = match &set.edit {
+                    Editability::Editable(target) if !target.key.is_empty() => target
+                        .key
+                        .iter()
+                        .map(|&k| data.columns.get(k).map(|c| c.name.clone()))
+                        .collect::<Option<Vec<_>>>(),
+                    _ => None,
+                };
                 let state = ServerPaging {
                     base_sql: set.sql.clone(),
                     page: 0,
@@ -2140,18 +2912,53 @@ impl ResultsPanel {
                     total_rows: None,
                     sort: data.sort(),
                     filters: data.column_filters().clone(),
+                    key_columns,
+                    cursors: Vec::new(),
                 };
-                self.request_page(set_ix, state, cx);
+                let count = crate::settings::settings(cx).query.auto_count_rows;
+                self.request_page(set_ix, state, count, cx);
             }
         }
+    }
+
+    /// Reload the current page together with the row count.
+    fn count_rows(&mut self, set_ix: usize, cx: &mut Context<Self>) {
+        let Some(state) = self.sets.get(set_ix).and_then(|s| s.server.clone()) else {
+            return;
+        };
+        self.request_page(set_ix, state, true, cx);
     }
 
     fn set_page(&mut self, set_ix: usize, page: usize, cx: &mut Context<Self>) {
         let Some(mut state) = self.sets.get(set_ix).and_then(|s| s.server.clone()) else {
             return;
         };
+        // Moving forward by key: remember where this page ends.
+        if page == state.page + 1 && state.keyset_after().is_some() {
+            let data = &self.sets[set_ix].table.read(cx).delegate().data;
+            let last = data.len().checked_sub(1).and_then(|ix| {
+                let row = data.row(ix);
+                let names = state.key_columns.as_ref()?;
+                names
+                    .iter()
+                    .map(|n| {
+                        let col = data.columns.iter().position(|c| &c.name == n)?;
+                        match row.get(col)? {
+                            Value::Null | Value::Bytes(_) => None,
+                            v => Some(crate::edit::edit_text(v)),
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
+            state.cursors.truncate(state.page);
+            match last {
+                Some(key) => state.cursors.push(key),
+                // A key we cannot quote: page by OFFSET from now on.
+                None => state.key_columns = None,
+            }
+        }
         state.page = page;
-        self.request_page(set_ix, state, cx);
+        self.request_page(set_ix, state, false, cx);
     }
 
     /// The sort or the column filters of a grid changed: a server-mode
@@ -2170,11 +2977,21 @@ impl ResultsPanel {
         }
         state.page = 0;
         state.total_rows = None;
-        self.request_page(set_ix, state, cx);
+        state.cursors.clear();
+        let count = crate::settings::settings(cx).query.auto_count_rows;
+        self.request_page(set_ix, state, count, cx);
     }
 
-    /// Ask the console to run one page (and the row count) of `state`.
-    fn request_page(&mut self, set_ix: usize, state: ServerPaging, cx: &mut Context<Self>) {
+    /// Ask the console to run one page of `state`, and the row count when
+    /// `count` is set and it is not known yet. COUNT(*) reads every matching
+    /// row, which on a big table is a heavy scan, so it is opt-in.
+    fn request_page(
+        &mut self,
+        set_ix: usize,
+        state: ServerPaging,
+        count: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.counting || self.next_server.is_some() {
             return; // a page is already on its way
         }
@@ -2197,21 +3014,29 @@ impl ResultsPanel {
                 },
             })
         });
-        let sql = tabula_sql::rewrite_query(
-            self.dialect,
-            &state.base_sql,
-            &filters,
-            sort.as_ref(),
-            Some(state.page_size),
-            Some(state.page * state.page_size),
-        );
-        let count_sql = tabula_sql::build_count_query(self.dialect, &state.base_sql, &filters);
-        self.count_sql = Some(count_sql.clone());
+        let sql = match (state.keyset_after(), &state.key_columns) {
+            (Some(after), Some(keys)) => tabula_sql::rewrite_query_keyset(
+                self.dialect,
+                &state.base_sql,
+                &filters,
+                keys,
+                after,
+                state.page_size,
+            ),
+            _ => tabula_sql::rewrite_query(
+                self.dialect,
+                &state.base_sql,
+                &filters,
+                sort.as_ref(),
+                Some(state.page_size),
+                Some(state.page * state.page_size),
+            ),
+        };
+        let count_sql = (count && state.total_rows.is_none())
+            .then(|| tabula_sql::build_count_query(self.dialect, &state.base_sql, &filters));
+        self.count_sql = count_sql.clone();
         self.next_server = Some(state);
-        cx.emit(ResultsEvent::ReloadServer {
-            sql,
-            count_sql: Some(count_sql),
-        });
+        cx.emit(ResultsEvent::ReloadServer { sql, count_sql });
         cx.notify();
     }
 
@@ -2300,7 +3125,7 @@ impl ResultsPanel {
                     )
                     .child(
                         Button::new("set-null")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label("NULL")
                             .tooltip("Set the selected cell to NULL")
@@ -2333,7 +3158,7 @@ impl ResultsPanel {
                         )
                         .child(
                             Button::new("submit-edits")
-                                .xsmall()
+                                .small()
                                 .primary()
                                 .icon(IconName::Check)
                                 .label(if busy {
@@ -2400,6 +3225,9 @@ impl ResultsPanel {
                             .on_action(cx.listener(move |this, _: &CancelCellEdit, window, cx| {
                                 this.cancel_edit(set_ix, window, cx);
                             }))
+                            .on_action(cx.listener(move |this, _: &PasteRows, window, cx| {
+                                this.paste_rows(set_ix, window, cx);
+                            }))
                             .on_action(cx.listener(move |this, _: &SubmitEdits, window, cx| {
                                 this.submit(set_ix, window, cx);
                             }))
@@ -2408,38 +3236,15 @@ impl ResultsPanel {
                             .h_full()
                             .map(|this| match (&set.plan, set.show_plan) {
                                 (Some(plan), true) => this.child(render_plan(plan, cx)),
-                                _ => this
-                                    .child(DataTable::new(&set.table).stripe(true).bordered(false)),
+                                _ => this.child(
+                                    DataTable::new(&set.table)
+                                        .stripe(true)
+                                        .bordered(false)
+                                        .header_row_height(px(44.)),
+                                ),
                             }),
                     )
-                    .when(self.show_value, |this| {
-                        this.child(
-                            v_flex()
-                                .w(px(340.))
-                                .h_full()
-                                .flex_shrink_0()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_1()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .truncate()
-                                        .child(self.viewer_title.clone()),
-                                )
-                                .child(
-                                    div().flex_1().min_h_0().child(
-                                        Editor::new(&self.viewer)
-                                            .bordered(false)
-                                            .readonly(true)
-                                            .h_full(),
-                                    ),
-                                ),
-                        )
-                    }),
+                    .when(self.show_value, |this| this.child(self.render_viewer(cx))),
             )
     }
 
@@ -2451,7 +3256,7 @@ impl ResultsPanel {
             .overflow_y_scroll()
             .p_2()
             .gap_1()
-            .font_family("monospace")
+            .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .when(self.log.is_empty(), |this| {
                 this.child(div().text_color(theme.muted_foreground).child(concat!(
@@ -2547,6 +3352,8 @@ fn filter_specs(
                         FilterOp::GreaterOrEqual => Sql::Gte,
                         FilterOp::IsNull => Sql::IsNull,
                         FilterOp::IsNotNull => Sql::IsNotNull,
+                        FilterOp::JsonPath => Sql::JsonPath,
+                        FilterOp::HasItem => Sql::HasItem,
                     };
                     (op, value.clone())
                 }
@@ -2834,6 +3641,49 @@ mod tests {
         );
         let long = "x".repeat(200);
         assert_eq!(preview(&long).chars().count(), 121);
+    }
+
+    #[test]
+    fn quick_values_follow_the_column_type() {
+        use super::{Dialect, quick_values};
+        let labels = |ty: &str, d| {
+            quick_values(ty, d)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("bool", Dialect::Postgres), ["true", "false", "NULL"]);
+        assert_eq!(
+            quick_values("bool", Dialect::MySql)[0].1.as_deref(),
+            Some("1")
+        );
+        assert_eq!(labels("timestamptz", Dialect::Postgres), ["Now", "NULL"]);
+        assert_eq!(labels("date", Dialect::Postgres), ["Today", "NULL"]);
+        assert_eq!(labels("uuid", Dialect::Postgres), ["New UUID", "NULL"]);
+        assert_eq!(labels("text", Dialect::Postgres), ["NULL"]);
+    }
+
+    #[test]
+    fn structured_values_are_checked_before_staging() {
+        use super::{ViewerKind, structured_input, viewer_kind};
+        assert_eq!(viewer_kind("jsonb", &Value::Null), ViewerKind::Json);
+        assert_eq!(viewer_kind("_int4", &Value::Null), ViewerKind::Array);
+        assert_eq!(viewer_kind("text[]", &Value::Null), ViewerKind::Array);
+        assert_eq!(viewer_kind("text", &Value::Null), ViewerKind::Plain);
+        assert!(structured_input(ViewerKind::Json, "{oops").is_err());
+        assert_eq!(
+            structured_input(ViewerKind::Json, " {\"a\":1} ").unwrap(),
+            "{\"a\":1}"
+        );
+        assert_eq!(
+            structured_input(ViewerKind::Array, r#"["a b", null, 3]"#).unwrap(),
+            r#"{"a b",NULL,3}"#
+        );
+        assert_eq!(
+            structured_input(ViewerKind::Array, "{1,2}").unwrap(),
+            "{1,2}"
+        );
+        assert!(structured_input(ViewerKind::Array, "1,2").is_err());
     }
 
     #[test]

@@ -18,6 +18,15 @@ pub struct SavedConsole {
     /// `schema.table` the console was opened for from the explorer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
+    /// Condition and order typed in a table's data view.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub order: String,
+    /// `ConnectionConfig::identity` of the connection a data view was opened
+    /// on: it reloads by itself only on that connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +85,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_without_a_connection_still_load() {
+        let text = "active = 0\n[[consoles]]\ntitle = \"t\"\ntext = \"\"\ntable = \"main.x\"\n";
+        let saved: SavedConsoles = toml::from_str(text).unwrap();
+        assert_eq!(saved.consoles[0].connection, None);
+    }
+
+    #[test]
     fn round_trip_and_damaged_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("consoles.toml");
@@ -89,12 +105,18 @@ mod tests {
                     text: "SELECT 1;\n-- \"quoted\" ''' \n".into(),
                     database: Some("analytics".into()),
                     table: Some("public.orders".into()),
+                    filter: "total > 10".into(),
+                    order: "id DESC".into(),
+                    connection: Some("conn-1".into()),
                 },
                 SavedConsole {
                     title: "Report".into(),
                     text: String::new(),
                     database: None,
                     table: None,
+                    filter: String::new(),
+                    order: String::new(),
+                    connection: None,
                 },
             ],
         };

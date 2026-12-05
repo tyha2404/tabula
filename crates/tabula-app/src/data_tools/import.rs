@@ -5,6 +5,7 @@
 //! row (all or nothing) or skip bad rows (listed with row number and reason,
 //! savable as CSV). Configurations can be saved as presets and re-run.
 
+use crate::pick;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -497,6 +498,25 @@ impl ImportPanel {
     }
 
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let production = self.ctx.source.environment == tabula_core::Environment::Production;
+        let what = match self.mode {
+            Mode::Append => "appends rows to",
+            Mode::Truncate => "EMPTIES, then fills",
+            Mode::Upsert => "inserts or updates rows in",
+        };
+        let description = format!(
+            "This import {what} {}.{} on {}.",
+            self.text(&self.schema, cx),
+            self.text(&self.table, cx),
+            self.ctx.source.display_name()
+        );
+        let this = cx.entity().downgrade();
+        super::confirm_production(window, cx, production, description, move |window, cx| {
+            this.update(cx, |this, cx| this.run_now(window, cx)).ok();
+        });
+    }
+
+    fn run_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.text(&self.path, cx);
         let table = self.text(&self.table, cx);
         let schema = self.text(&self.schema, cx);
@@ -947,6 +967,7 @@ impl Render for ImportPanel {
 
         let mode_button = |id: &'static str, text: &'static str, mode: Mode, current: Mode| {
             Checkbox::new(id)
+                .small()
                 .label(text)
                 .checked(current == mode)
                 .on_click(cx.listener(move |this, _: &bool, _, cx| {
@@ -994,11 +1015,23 @@ impl Render for ImportPanel {
                         h_flex()
                             .gap_2()
                             .child(label("Target"))
-                            .child(div().w(px(130.)).child(Input::new(&self.database).small()))
-                            .child(div().w(px(120.)).child(Input::new(&self.schema).small()))
-                            .child(div().w(px(160.)).child(Input::new(&self.table).small()))
+                            .child(pick::field("imp-db-pick", &self.database, 130., "Pick a database", pick::databases(&self.ctx)))
+                            .child(pick::field(
+                                "imp-schema-pick",
+                                &self.schema,
+                                120.,
+                                "Pick a schema",
+                                pick::schemas(&self.ctx, Some(self.database.clone())),
+                            ))
+                            .child(pick::field(
+                                "imp-table-pick",
+                                &self.table,
+                                160.,
+                                "Pick an existing table (or type a new name)",
+                                pick::tables(&self.ctx, Some(self.database.clone()), self.schema.clone()),
+                            ))
                             .child(
-                                Checkbox::new("imp-create")
+                                Checkbox::new("imp-create").small()
                                     .label("Create new table")
                                     .checked(self.create)
                                     .on_click(cx.listener(|this, v: &bool, window, cx| {
@@ -1010,7 +1043,7 @@ impl Render for ImportPanel {
                                     })),
                             )
                             .child(label("Batch"))
-                            .child(div().w(px(70.)).child(Input::new(&self.batch).small())),
+                            .child(pick::field("imp-batch-pick", &self.batch, 70., "Rows per INSERT batch", pick::fixed(pick::BATCH_SIZES))),
                     )
                     .child(
                         h_flex()
@@ -1020,12 +1053,22 @@ impl Render for ImportPanel {
                             .child(mode_button("imp-truncate", "Truncate first", Mode::Truncate, self.mode))
                             .child(mode_button("imp-upsert", "Upsert by key", Mode::Upsert, self.mode))
                             .when(self.mode == Mode::Upsert, |this| {
-                                this.child(div().w(px(220.)).child(Input::new(&self.keys).small()))
+                                this.child(div().w(px(220.)).child(pick::input_multi(
+                                    "imp-keys-pick",
+                                    &self.keys,
+                                    "Pick the key columns that identify a row",
+                                    pick::columns(
+                                        &self.ctx,
+                                        Some(self.database.clone()),
+                                        self.schema.clone(),
+                                        self.table.clone(),
+                                    ),
+                                )))
                             })
                             .child(div().w(px(12.)))
                             .child(label("On error"))
                             .child(
-                                Checkbox::new("imp-stop")
+                                Checkbox::new("imp-stop").small()
                                     .label("Stop (all or nothing)")
                                     .checked(!self.skip_bad)
                                     .on_click(cx.listener(|this, _: &bool, _, cx| {
@@ -1034,7 +1077,7 @@ impl Render for ImportPanel {
                                     })),
                             )
                             .child(
-                                Checkbox::new("imp-skip")
+                                Checkbox::new("imp-skip").small()
                                     .label("Skip bad rows")
                                     .checked(self.skip_bad)
                                     .on_click(cx.listener(|this, _: &bool, _, cx| {

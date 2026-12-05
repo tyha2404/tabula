@@ -5,6 +5,7 @@ mod assets;
 mod bookmarks;
 mod column_filter;
 mod completion;
+mod confirm;
 mod connection_manager;
 mod connections;
 mod console;
@@ -19,6 +20,7 @@ mod history;
 mod inspections;
 mod metadata;
 mod objects;
+mod pick;
 mod query_builder_view;
 mod results;
 mod runtime;
@@ -44,6 +46,7 @@ gpui_kit::actions!(
         NewConsole,
         CloseConsole,
         CopySelection,
+        PasteRows,
         EditCell,
         CancelCellEdit,
         SubmitEdits,
@@ -169,6 +172,7 @@ fn main() {
                 KeyBinding::new(primary!("i"), AskAi, Some("Workspace")),
                 KeyBinding::new(primary!("d"), AddBookmark, Some("Workspace")),
                 KeyBinding::new(primary!("c"), CopySelection, Some("ResultGrid")),
+                KeyBinding::new(primary!("v"), PasteRows, Some("ResultGrid")),
                 KeyBinding::new("f2", EditCell, Some("ResultGrid")),
                 KeyBinding::new(primary!("s"), SubmitEdits, Some("ResultGrid")),
                 KeyBinding::new("escape", CancelCellEdit, Some("ResultGrid > Input")),

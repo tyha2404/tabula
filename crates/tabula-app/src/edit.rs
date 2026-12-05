@@ -194,10 +194,12 @@ pub fn edit_text(v: &Value) -> String {
 }
 
 /// One statement to run, and what it saves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub sql: String,
     pub kind: ChangeKind,
+    /// The row as loaded (updates and deletes), for the change log.
+    pub before: Option<Row>,
     /// Statement that fetches the saved row afterwards (MySQL has no
     /// RETURNING); `None` when `sql` returns it itself or for deletes.
     pub refetch: Option<String>,
@@ -230,20 +232,160 @@ impl EditTarget {
         }
     }
 
+    /// `col = <fetched value>`, comparing JSON as JSON: a JSON column never
+    /// equals a string in MySQL, and PostgreSQL's `json` has no `=`.
+    fn equals(&self, ix: usize, value: &Value) -> String {
+        let col = self.col(ix);
+        match value {
+            Value::Null => format!("{col} IS NULL"),
+            Value::Json(_) => {
+                let lit = tabula_export::sql_literal(value, self.dialect);
+                match self.dialect {
+                    Dialect::MySql => format!("{col} = CAST({lit} AS JSON)"),
+                    Dialect::Postgres => format!("{col}::jsonb = {lit}::jsonb"),
+                    _ => format!("{col} = {lit}"),
+                }
+            }
+            v => format!("{col} = {}", tabula_export::sql_literal(v, self.dialect)),
+        }
+    }
+
     /// `WHERE key = <fetched value> AND ...`.
-    fn key_filter(&self, row: &Row) -> String {
+    pub(crate) fn key_filter(&self, row: &Row) -> String {
         self.key
             .iter()
-            .map(|&k| match &row[k] {
-                Value::Null => format!("{} IS NULL", self.col(k)),
-                v => format!(
-                    "{} = {}",
-                    self.col(k),
-                    tabula_export::sql_literal(v, self.dialect)
-                ),
-            })
+            .map(|&k| self.equals(k, &row[k]))
             .collect::<Vec<_>>()
             .join(" AND ")
+    }
+
+    /// WHERE for deleting a loaded row. With optimistic locking it also
+    /// checks the other loaded columns, so a row someone changed since it
+    /// was loaded is not deleted blindly (the DELETE then matches no row and
+    /// the save stops with a conflict). Floats, binary and undecoded values
+    /// are skipped: comparing them for equality is unreliable.
+    pub(crate) fn delete_filter(&self, row: &Row) -> String {
+        let mut filter = self.key_filter(row);
+        if self.optimistic {
+            for (c, v) in row.iter().enumerate().take(self.columns.len()) {
+                if self.key.contains(&c)
+                    || matches!(v, Value::Float(_) | Value::Bytes(_) | Value::Unsupported(_))
+                {
+                    continue;
+                }
+                filter.push_str(" AND ");
+                filter.push_str(&self.equals(c, v));
+            }
+        }
+        filter
+    }
+
+    /// Statement that turns `after` back into `before`: an UPDATE of the
+    /// columns that changed, an INSERT of a deleted row, or a DELETE of an
+    /// inserted one. `Ok(None)` when nothing changed.
+    pub fn undo_one(
+        &self,
+        before: Option<&Row>,
+        after: Option<&Row>,
+    ) -> Result<Option<String>, String> {
+        let table = self.table_ref();
+        let unreadable = |row: &Row| {
+            row.iter()
+                .position(|v| matches!(v, Value::Unsupported(_)))
+                .map(|c| {
+                    format!(
+                        "column {} has a type Tabula cannot read back, so its old value is unknown",
+                        self.columns[c]
+                    )
+                })
+        };
+        let literal = |v: &Value| tabula_export::sql_literal(v, self.dialect);
+        let key_where = |row: &Row| -> Result<String, String> {
+            if self.key.is_empty() {
+                return Err(format!("{table} has no primary key to find the row by"));
+            }
+            Ok(self.key_filter(row))
+        };
+        match (before, after) {
+            (Some(b), Some(a)) => {
+                if let Some(e) = unreadable(b) {
+                    return Err(e);
+                }
+                let set: Vec<String> = (0..self.columns.len())
+                    .filter(|&c| b.get(c) != a.get(c))
+                    .map(|c| format!("{} = {}", self.col(c), literal(&b[c])))
+                    .collect();
+                if set.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(format!(
+                    "UPDATE {table} SET {} WHERE {}",
+                    set.join(", "),
+                    key_where(a)?
+                )))
+            }
+            (Some(b), None) => {
+                if let Some(e) = unreadable(b) {
+                    return Err(e);
+                }
+                let cols = (0..self.columns.len())
+                    .map(|c| self.col(c))
+                    .collect::<Vec<_>>();
+                let vals = b.iter().map(literal).collect::<Vec<_>>();
+                Ok(Some(format!(
+                    "INSERT INTO {table} ({}) VALUES ({})",
+                    cols.join(", "),
+                    vals.join(", ")
+                )))
+            }
+            (None, Some(a)) => Ok(Some(format!("DELETE FROM {table} WHERE {}", key_where(a)?))),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Change-log record of rows changed in order (`before`, `after`), with
+    /// the undo statements in reverse order.
+    pub fn change_record(
+        &self,
+        database: Option<String>,
+        rows: &[(Option<Row>, Option<Row>)],
+    ) -> tabula_config::ChangeRecord {
+        let text = |row: &Option<Row>| {
+            row.as_ref().map(|r| {
+                r.iter()
+                    .map(|v| (!matches!(v, Value::Null)).then(|| edit_text(v)))
+                    .collect()
+            })
+        };
+        let mut undo = Vec::new();
+        let mut note = None;
+        for (before, after) in rows.iter().rev() {
+            match self.undo_one(before.as_ref(), after.as_ref()) {
+                Ok(Some(sql)) => undo.push(format!("{sql};")),
+                Ok(None) => {}
+                Err(e) => {
+                    note = Some(format!("No undo SQL: {e}."));
+                    break;
+                }
+            }
+        }
+        tabula_config::ChangeRecord {
+            database,
+            table: match &self.schema {
+                Some(schema) => format!("{schema}.{}", self.table),
+                None => self.table.clone(),
+            },
+            columns: self.columns.clone(),
+            rows: rows
+                .iter()
+                .map(|(b, a)| tabula_config::RowChange {
+                    before: text(b),
+                    after: text(a),
+                })
+                .collect(),
+            undo: (note.is_none() && !undo.is_empty()).then(|| undo.join("\n")),
+            note,
+        }
     }
 
     fn select_list(&self) -> String {
@@ -273,8 +415,9 @@ impl EditTarget {
         let mut out = Vec::new();
         for &r in &pending.deletes {
             out.push(Change {
-                sql: format!("DELETE FROM {table} WHERE {}", self.key_filter(row(r))),
+                sql: format!("DELETE FROM {table} WHERE {}", self.delete_filter(row(r))),
                 kind: ChangeKind::Delete { row: r },
+                before: Some(row(r).clone()),
                 refetch: None,
             });
         }
@@ -310,14 +453,7 @@ impl EditTarget {
                     .keys()
                     .copied()
                     .filter(|c| !self.key.contains(c))
-                    .map(|c| match &fetched[c] {
-                        Value::Null => format!("{} IS NULL", self.col(c)),
-                        v => format!(
-                            "{} = {}",
-                            self.col(c),
-                            tabula_export::sql_literal(v, self.dialect)
-                        ),
-                    })
+                    .map(|c| self.equals(c, &fetched[c]))
                     .collect();
                 if !extra.is_empty() {
                     filter.push_str(" AND ");
@@ -327,6 +463,7 @@ impl EditTarget {
             out.push(Change {
                 sql: format!("UPDATE {table} SET {set} WHERE {filter}{returning}"),
                 kind: ChangeKind::Update { row: r },
+                before: Some(fetched.clone()),
                 refetch,
             });
         }
@@ -370,6 +507,7 @@ impl EditTarget {
             out.push(Change {
                 sql,
                 kind: ChangeKind::Insert { index: i },
+                before: None,
                 refetch,
             });
         }
@@ -392,12 +530,30 @@ pub async fn collect(conn: &dyn Connection, sql: &str) -> Result<(Vec<Row>, Opti
     Ok((rows, affected))
 }
 
+/// Run a query and collect its column names and rows.
+pub async fn collect_columns(
+    conn: &dyn Connection,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Row>), Error> {
+    let mut stream = conn.execute(sql, 500).await?;
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    while let Some(event) = stream.next().await {
+        match event? {
+            QueryEvent::Columns(cols) => columns = cols.into_iter().map(|c| c.name).collect(),
+            QueryEvent::Rows(batch) => rows.extend(batch),
+            QueryEvent::Done { .. } => {}
+        }
+    }
+    Ok((columns, rows))
+}
+
 /// Run one statement of a save and check it hit exactly one row. Returns
 /// the row as stored (for updates and inserts).
 pub async fn apply_change(conn: &dyn Connection, change: &Change) -> Result<Option<Row>, Error> {
     let (rows, affected) = collect(conn, &change.sql).await?;
     let mismatch = |what: &str, n: u64| {
-        Error::Unsupported(if n == 0 {
+        Error::Conflict(if n == 0 {
             format!(
                 "{what} matched no row: it was changed or deleted by someone else since it \
                  was loaded — reload the result to see the current values"
@@ -426,11 +582,11 @@ pub async fn apply_change(conn: &dyn Connection, change: &Change) -> Result<Opti
             }
             rows
         }
-        // MySQL reports 0 rows for an UPDATE that changes nothing: allow 0
-        // or 1, then read the row back.
+        // MySQL sessions report rows matched (CLIENT_FOUND_ROWS): an UPDATE
+        // must match exactly one row, then the row is read back.
         Some(refetch) => {
             let n = affected.unwrap_or(0);
-            if n > 1 {
+            if n > 1 || (what == "UPDATE" && n == 0) {
                 return Err(mismatch(what, n));
             }
             let (rows, _) = collect(conn, refetch).await?;
@@ -554,6 +710,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn undo_sql_restores_old_values() {
+        let t = target(Dialect::Postgres);
+        let before: Row = vec![Value::Int(1), Value::Text("an".into()), Value::Null];
+        let after: Row = vec![Value::Int(1), Value::Text("it's".into()), Value::Null];
+        assert_eq!(
+            t.undo_one(Some(&before), Some(&after)).unwrap().unwrap(),
+            "UPDATE \"users\" SET \"name\" = 'an' WHERE \"id\" = 1"
+        );
+        assert_eq!(t.undo_one(Some(&before), Some(&before)).unwrap(), None);
+        assert_eq!(
+            t.undo_one(Some(&before), None).unwrap().unwrap(),
+            "INSERT INTO \"users\" (\"id\", \"name\", \"note\") VALUES (1, 'an', NULL)"
+        );
+        assert_eq!(
+            t.undo_one(None, Some(&after)).unwrap().unwrap(),
+            "DELETE FROM \"users\" WHERE \"id\" = 1"
+        );
+        // The key itself changed: find the row by its new key.
+        let moved: Row = vec![Value::Int(9), Value::Text("an".into()), Value::Null];
+        assert_eq!(
+            t.undo_one(Some(&before), Some(&moved)).unwrap().unwrap(),
+            "UPDATE \"users\" SET \"id\" = 1 WHERE \"id\" = 9"
+        );
+        let unknown: Row = vec![Value::Int(1), Value::Unsupported("x".into()), Value::Null];
+        assert!(t.undo_one(Some(&unknown), None).is_err());
+    }
+
+    #[test]
+    fn change_record_undoes_in_reverse_order() {
+        let t = target(Dialect::MySql);
+        let a: Row = vec![Value::Int(1), Value::Text("a".into()), Value::Null];
+        let b: Row = vec![Value::Int(1), Value::Text("b".into()), Value::Null];
+        let new: Row = vec![Value::Int(2), Value::Text("n".into()), Value::Null];
+        let r = t.change_record(None, &[(Some(a), Some(b)), (None, Some(new))]);
+        assert_eq!(
+            r.undo.as_deref(),
+            Some(
+                "DELETE FROM `users` WHERE `id` = 2;\nUPDATE `users` SET `name` = 'a' WHERE `id` = 1;"
+            )
+        );
+        assert_eq!(r.rows[0].before.as_ref().unwrap()[2], None);
+        assert_eq!(r.rows[1].before, None);
+        assert_eq!(r.note, None);
+    }
+
+    /// Undo SQL built from values as the drivers return them must bring
+    /// every column type back exactly (PostgreSQL / MySQL from the
+    /// `TABULA_TEST_*_URL` variables; skipped when unset).
+    #[test]
+    fn undo_round_trips_on_real_databases() {
+        let cases = [
+            (
+                "TABULA_TEST_PG_URL",
+                Dialect::Postgres,
+                "CREATE TABLE tabula_undo (id int PRIMARY KEY, t text, n numeric(10,2), \
+                 ts timestamptz, d date, j jsonb, arr int[], b bool, by bytea, u uuid, f float8)",
+                "INSERT INTO tabula_undo VALUES (1, 'it''s \\ ok', 12.50, \
+                 '2026-01-02 03:04:05.678+00', '2026-01-02', '{\"a\": [1, \"x\"]}', \
+                 '{1,NULL,3}', true, '\\xcafe', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 0.1)",
+                "UPDATE tabula_undo SET t = 'x', n = 1, ts = now(), d = '2000-01-01', \
+                 j = '{}', arr = '{}', b = false, by = '\\x00', u = gen_random_uuid(), f = 2",
+            ),
+            (
+                "TABULA_TEST_MYSQL_URL",
+                Dialect::MySql,
+                "CREATE TABLE tabula_undo (id int PRIMARY KEY, t varchar(20), \
+                 n decimal(10,2), ts datetime(3), d date, j json, b tinyint(1), \
+                 bv varbinary(10), f double)",
+                "INSERT INTO tabula_undo VALUES (1, 'it''s \\\\ ok', 12.50, \
+                 '2026-01-02 03:04:05.678', '2026-01-02', '{\"a\": [1, \"x\"]}', 1, \
+                 X'cafe', 0.1)",
+                "UPDATE tabula_undo SET t = 'x', n = 1, ts = now(), d = '2000-01-01', \
+                 j = '{}', b = 0, bv = X'00', f = 2",
+            ),
+        ];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (var, dialect, create, insert, update) in cases {
+            let Ok(url) = std::env::var(var) else {
+                eprintln!("{var} not set; skipping");
+                continue;
+            };
+            rt.block_on(async {
+                let config = tabula_core::ConnectionConfig::from_url(&url).unwrap();
+                let conn = tabula_drivers::driver_for(config.kind)
+                    .unwrap()
+                    .connect(&config)
+                    .await
+                    .unwrap();
+                let run = |sql: String| {
+                    let conn = conn.clone();
+                    async move { collect(&*conn, &sql).await.unwrap() }
+                };
+                let all = || {
+                    let conn = conn.clone();
+                    async move {
+                        collect_columns(&*conn, "SELECT * FROM tabula_undo")
+                            .await
+                            .unwrap()
+                    }
+                };
+                run("DROP TABLE IF EXISTS tabula_undo".into()).await;
+                run(create.into()).await;
+                run(insert.into()).await;
+                let (columns, before) = all().await;
+                let t = EditTarget {
+                    schema: None,
+                    table: "tabula_undo".into(),
+                    columns,
+                    key: vec![0],
+                    dialect,
+                    optimistic: false,
+                };
+                // UPDATE, then its undo.
+                run(update.into()).await;
+                let (_, after) = all().await;
+                assert_ne!(before, after, "{var}");
+                let undo = t
+                    .undo_one(Some(&before[0]), Some(&after[0]))
+                    .unwrap()
+                    .unwrap();
+                run(undo.clone()).await;
+                assert_eq!(all().await.1, before, "{var}: {undo}");
+                // DELETE, then its undo (an INSERT of every column).
+                run("DELETE FROM tabula_undo".into()).await;
+                let undo = t.undo_one(Some(&before[0]), None).unwrap().unwrap();
+                run(undo.clone()).await;
+                assert_eq!(all().await.1, before, "{var}: {undo}");
+                run("DROP TABLE tabula_undo".into()).await;
+            });
+        }
+    }
+
     fn rows() -> Vec<Row> {
         vec![
             vec![Value::Int(1), Value::Text("ann".into()), Value::Null],
@@ -614,6 +903,29 @@ mod tests {
     }
 
     #[test]
+    fn json_values_are_compared_as_json() {
+        let mut target = EditTarget {
+            schema: None,
+            table: "t".into(),
+            columns: vec!["id".into(), "doc".into()],
+            key: vec![0],
+            dialect: Dialect::MySql,
+            optimistic: true,
+        };
+        let row = [Value::Int(1), Value::Json("{\"a\": 1}".into())];
+        assert_eq!(
+            target.equals(1, &row[1]),
+            "`doc` = CAST('{\"a\": 1}' AS JSON)"
+        );
+        target.dialect = Dialect::Postgres;
+        assert_eq!(
+            target.equals(1, &row[1]),
+            "\"doc\"::jsonb = '{\"a\": 1}'::jsonb"
+        );
+        assert_eq!(target.equals(0, &Value::Null), "\"id\" IS NULL");
+    }
+
+    #[test]
     fn optimistic_update_checks_loaded_values() {
         let rows = rows();
         let mut p = PendingEdits::default();
@@ -634,6 +946,29 @@ mod tests {
                 r#"UPDATE "users" SET "name" = 'Ann', "note" = 'n' WHERE "id" = 1 AND "name" = 'ann' AND "note" IS NULL RETURNING "id", "name", "note""#
             ]
         );
+    }
+
+    #[test]
+    fn optimistic_delete_checks_loaded_values() {
+        let rows = rows();
+        let mut p = PendingEdits::default();
+        p.toggle_delete(0);
+        let strict = EditTarget {
+            optimistic: true,
+            ..target(Dialect::Postgres)
+        };
+        let sql: Vec<String> = strict
+            .changes(&p, |r| &rows[r])
+            .into_iter()
+            .map(|c| c.sql)
+            .collect();
+        assert_eq!(
+            sql,
+            [r#"DELETE FROM "users" WHERE "id" = 1 AND "name" = 'ann' AND "note" IS NULL"#]
+        );
+        // Without optimistic locking only the key is used.
+        let plain = target(Dialect::Postgres).changes(&p, |r| &rows[r]);
+        assert_eq!(plain[0].sql, r#"DELETE FROM "users" WHERE "id" = 1"#);
     }
 
     #[test]
@@ -758,6 +1093,63 @@ mod db_tests {
         run(conn, "RELEASE SAVEPOINT tabula_edit").await;
         run(conn, "COMMIT").await;
         assert_eq!(run(conn, select).await.len(), 3);
+
+        // Optimistic locking against a change made by someone else after
+        // the rows were loaded.
+        let strict = EditTarget {
+            optimistic: true,
+            ..target.clone()
+        };
+        let loaded = run(conn, select).await;
+        let id = |r: usize| loaded[r][0].display().into_owned();
+        // Someone else renames row 0 and changes the note of row 1.
+        run(
+            conn,
+            &format!(
+                "UPDATE tabula_edit_t SET name = 'other' WHERE id = {}",
+                id(0)
+            ),
+        )
+        .await;
+        run(
+            conn,
+            &format!(
+                "UPDATE tabula_edit_t SET note = 'other' WHERE id = {}",
+                id(1)
+            ),
+        )
+        .await;
+        // Editing the renamed cell is refused instead of overwriting it.
+        let mut edit = PendingEdits::default();
+        edit.set_cell(0, 1, Some("mine".into()), &loaded[0][1]);
+        let change = &strict.changes(&edit, |r| &loaded[r])[0];
+        let err = apply_change(conn, change).await.unwrap_err();
+        assert!(
+            err.to_string().contains("someone else"),
+            "{dialect:?}: {err}"
+        );
+        // Deleting the row whose note changed is refused too.
+        let mut del = PendingEdits::default();
+        del.toggle_delete(1);
+        let change = &strict.changes(&del, |r| &loaded[r])[0];
+        let err = apply_change(conn, change).await.unwrap_err();
+        assert!(
+            err.to_string().contains("someone else"),
+            "{dialect:?}: {err}"
+        );
+        // An untouched row is deleted normally.
+        let mut del = PendingEdits::default();
+        del.toggle_delete(2);
+        let change = &strict.changes(&del, |r| &loaded[r])[0];
+        apply_change(conn, change)
+            .await
+            .unwrap_or_else(|e| panic!("{dialect:?}: {}: {e}", change.sql));
+        let left: Vec<Value> = run(conn, select)
+            .await
+            .iter()
+            .map(|r| r[1].clone())
+            .collect();
+        assert_eq!(left, [text("other"), text("cy")], "{dialect:?}");
         run(conn, "DROP TABLE tabula_edit_t").await;
     }
 

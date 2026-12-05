@@ -124,6 +124,23 @@ impl Metadata {
             .map(|(s, _)| s.as_str())
     }
 
+    /// Foreign keys of the loaded schemas, for the AI schema context.
+    pub fn ai_foreign_keys(&self) -> Vec<tabula_sql::AiForeignKey> {
+        self.foreign_keys
+            .iter()
+            .flat_map(|(schema, fks)| {
+                fks.iter().map(move |fk| tabula_sql::AiForeignKey {
+                    schema: schema.clone(),
+                    table: fk.source_table.clone(),
+                    column: fk.source_column.clone(),
+                    target_schema: fk.target_schema.clone(),
+                    target_table: fk.target_table.clone(),
+                    target_column: fk.target_column.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub fn connection(&self) -> Option<Arc<dyn Connection>> {
         self.conn.clone()
     }

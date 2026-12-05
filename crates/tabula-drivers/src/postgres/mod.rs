@@ -57,10 +57,21 @@ impl Driver for PostgresDriver {
             }
         };
 
+        // For ending the session from another connection if a cancel does
+        // not get through.
+        let backend_pid = match client.query_one("SELECT pg_backend_pid()", &[]).await {
+            Ok(row) => row.try_get::<_, i32>(0).ok(),
+            Err(e) => {
+                tracing::warn!("reading pg_backend_pid: {e}");
+                None
+            }
+        };
         Ok(Arc::new(PostgresConnection {
             client: Arc::new(client),
             tls,
             io_task,
+            pg_config,
+            backend_pid,
         }))
     }
 }
@@ -110,16 +121,46 @@ fn to_pg_config(config: &ConnectionConfig) -> Result<tokio_postgres::Config> {
         SslMode::Prefer => PgSslMode::Prefer,
         SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull => PgSslMode::Require,
     });
-    if config.read_only {
-        pg.options("-c default_transaction_read_only=on");
+    let options = session_options(config);
+    if !options.is_empty() {
+        pg.options(options);
     }
+    // Notice a dead peer (dropped VPN, NAT timeout) within about a minute
+    // instead of the OS default of two hours.
+    pg.keepalives(true);
+    pg.keepalives_idle(Duration::from_secs(30));
+    pg.keepalives_interval(Duration::from_secs(10));
+    pg.keepalives_retries(3);
     Ok(pg)
+}
+
+/// Startup `options` (`-c name=value …`): read-only mode and the session
+/// timeouts.
+fn session_options(config: &ConnectionConfig) -> String {
+    let mut parts = Vec::new();
+    if config.read_only {
+        parts.push("-c default_transaction_read_only=on".to_owned());
+    }
+    let t = config.session_timeouts();
+    let ms = |secs: u32| u64::from(secs) * 1000;
+    if let Some(s) = t.statement_secs {
+        parts.push(format!("-c statement_timeout={}", ms(s)));
+    }
+    if let Some(s) = t.lock_secs {
+        parts.push(format!("-c lock_timeout={}", ms(s)));
+    }
+    if let Some(s) = t.idle_in_transaction_secs {
+        parts.push(format!("-c idle_in_transaction_session_timeout={}", ms(s)));
+    }
+    parts.join(" ")
 }
 
 pub struct PostgresConnection {
     client: Arc<Client>,
     tls: Option<MakeRustlsConnect>,
     io_task: JoinHandle<()>,
+    pg_config: tokio_postgres::Config,
+    backend_pid: Option<i32>,
 }
 
 impl Drop for PostgresConnection {
@@ -142,6 +183,10 @@ impl Connection for PostgresConnection {
             .map_err(map_error)?;
         let version: String = row.get(0);
         Ok(format!("PostgreSQL {version}"))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.client.is_closed()
     }
 
     async fn ping(&self) -> Result<()> {
@@ -185,6 +230,8 @@ impl Connection for PostgresConnection {
         Arc::new(PostgresCancel {
             token: self.client.cancel_token(),
             tls: self.tls.clone(),
+            pg_config: self.pg_config.clone(),
+            backend_pid: self.backend_pid,
         })
     }
 
@@ -419,6 +466,8 @@ async fn stream_query(
 struct PostgresCancel {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
+    pg_config: tokio_postgres::Config,
+    backend_pid: Option<i32>,
 }
 
 #[async_trait]
@@ -429,6 +478,33 @@ impl CancelHandle for PostgresCancel {
             Some(tls) => self.token.cancel_query(tls.clone()).await,
         };
         result.map_err(connect_error)
+    }
+
+    async fn terminate(&self) -> Result<()> {
+        let Some(pid) = self.backend_pid else {
+            return Err(Error::Unsupported(
+                "the session's server process id is unknown".into(),
+            ));
+        };
+        let mut config = self.pg_config.clone();
+        config.connect_timeout(Duration::from_secs(10));
+        let client = match &self.tls {
+            None => {
+                let (client, conn) = config.connect(NoTls).await.map_err(connect_error)?;
+                tokio::spawn(drive(conn));
+                client
+            }
+            Some(tls) => {
+                let (client, conn) = config.connect(tls.clone()).await.map_err(connect_error)?;
+                tokio::spawn(drive(conn));
+                client
+            }
+        };
+        client
+            .execute("SELECT pg_terminate_backend($1)", &[&pid])
+            .await
+            .map_err(map_error)?;
+        Ok(())
     }
 }
 
@@ -451,7 +527,9 @@ fn map_error(e: tokio_postgres::Error) -> Error {
             Error::Query(QueryError::new(error_message(&e)))
         };
     };
-    if *db.code() == SqlState::QUERY_CANCELED {
+    // 57014 is also what statement_timeout raises: keep that message, so
+    // the user learns a limit stopped the statement, not a cancel.
+    if *db.code() == SqlState::QUERY_CANCELED && !db.message().contains("timeout") {
         return Error::Cancelled;
     }
     Error::Query(QueryError {
@@ -472,5 +550,25 @@ fn error_message(e: &tokio_postgres::Error) -> String {
     match e.source() {
         Some(source) => format!("{e}: {source}"),
         None => e.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_options;
+    use tabula_core::{ConnectionConfig, DriverKind, Environment, OPT_STATEMENT_TIMEOUT};
+
+    #[test]
+    fn session_options_carry_timeouts() {
+        let mut c = ConnectionConfig::new(DriverKind::Postgres);
+        assert_eq!(session_options(&c), "");
+        c.read_only = true;
+        c.environment = Environment::Production;
+        c.options.insert(OPT_STATEMENT_TIMEOUT.into(), "30".into());
+        assert_eq!(
+            session_options(&c),
+            "-c default_transaction_read_only=on -c statement_timeout=30000 \
+             -c lock_timeout=10000 -c idle_in_transaction_session_timeout=900000"
+        );
     }
 }

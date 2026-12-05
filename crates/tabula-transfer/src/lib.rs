@@ -27,6 +27,7 @@ mod driver;
 mod excel;
 mod export;
 mod json;
+mod paste;
 
 pub use convert::Conversion;
 pub use csv::{CsvSink, CsvSource};
@@ -34,6 +35,7 @@ pub use driver::{DriverSink, DriverSource};
 pub use excel::{ExcelSource, sheet_names};
 pub use export::ExportSink;
 pub use json::JsonSource;
+pub use paste::{PasteError, Pasted, PastedCell, parse_pasted_rows};
 
 use async_trait::async_trait;
 use tabula_core::{Column, Error, QueryError, Result, Row};

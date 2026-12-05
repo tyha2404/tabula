@@ -3,6 +3,7 @@
 //! through `tabula-export` — never through the grid — with progress, Cancel
 //! and format options (delimiter, header, NULL text, gzip, SQL table name).
 
+use crate::pick;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -418,7 +419,7 @@ impl Render for ExportPanel {
                                 self.ctx.source.display_name()
                             )))
                             .child(label("Database"))
-                            .child(div().w(px(150.)).child(Input::new(&self.database).small())),
+                            .child(pick::field("exp-db-pick", &self.database, 150., "Pick a database", pick::databases(&self.ctx))),
                     )
                     .child(
                         h_flex()
@@ -426,7 +427,7 @@ impl Render for ExportPanel {
                             .child(div().w(px(70.)).text_sm().font_semibold().child("Format"))
                             .child(div().w(px(150.)).child(Select::new(&self.format).small()))
                             .child(
-                                Checkbox::new("exp-header")
+                                Checkbox::new("exp-header").small()
                                     .label("Header")
                                     .checked(self.header)
                                     .disabled(!delimited && format != Format::Xlsx)
@@ -436,19 +437,19 @@ impl Render for ExportPanel {
                                     })),
                             )
                             .child(label("Delimiter"))
-                            .child(
-                                div()
-                                    .w(px(44.))
-                                    .child(Input::new(&self.delimiter).small().disabled(format != Format::Csv)),
-                            )
+                            .child(div().w(px(72.)).child(if format == Format::Csv {
+                                pick::input("exp-delim-pick", &self.delimiter, "Pick a delimiter", pick::labeled(pick::DELIMITERS))
+                            } else {
+                                Input::new(&self.delimiter).small().disabled(true)
+                            }))
                             .child(label("NULL as"))
+                            .child(div().w(px(100.)).child(if delimited {
+                                pick::input("exp-null-pick", &self.null_text, "How NULL is written", pick::labeled(pick::NULL_TEXTS))
+                            } else {
+                                Input::new(&self.null_text).small().disabled(true)
+                            }))
                             .child(
-                                div()
-                                    .w(px(80.))
-                                    .child(Input::new(&self.null_text).small().disabled(!delimited)),
-                            )
-                            .child(
-                                Checkbox::new("exp-gzip")
+                                Checkbox::new("exp-gzip").small()
                                     .label("gzip (.gz)")
                                     .checked(self.gzip)
                                     .disabled(format == Format::Xlsx)

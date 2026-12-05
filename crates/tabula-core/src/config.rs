@@ -252,6 +252,22 @@ impl fmt::Debug for SshConfig {
     }
 }
 
+/// `options` key: statement timeout in seconds.
+pub const OPT_STATEMENT_TIMEOUT: &str = "statement_timeout";
+/// `options` key: how long a statement waits for a lock, in seconds.
+pub const OPT_LOCK_TIMEOUT: &str = "lock_timeout";
+/// `options` key: how long a session may sit idle inside an open
+/// transaction before the server ends it, in seconds (PostgreSQL).
+pub const OPT_IDLE_IN_TRANSACTION_TIMEOUT: &str = "idle_in_transaction_timeout";
+
+/// Effective server-side limits of a session (`None` = no limit).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionTimeouts {
+    pub statement_secs: Option<u32>,
+    pub lock_secs: Option<u32>,
+    pub idle_in_transaction_secs: Option<u32>,
+}
+
 /// Everything needed to open a connection, plus how to present it.
 ///
 /// The password is never serialized: it lives in memory, and the connection
@@ -426,6 +442,16 @@ impl ConnectionConfig {
         }
     }
 
+    /// Stable key for "the same connection" across sessions: the saved id,
+    /// or for an unsaved one (a URL) its scheme and target. Never includes
+    /// the password.
+    pub fn identity(&self) -> String {
+        if !self.id.is_empty() {
+            return self.id.clone();
+        }
+        format!("{}://{}", self.kind.url_scheme(), self.display_target())
+    }
+
     /// Short label such as `postgres@localhost:5432/app`.
     pub fn display_target(&self) -> String {
         if self.kind == DriverKind::Sqlite {
@@ -445,6 +471,31 @@ impl ConnectionConfig {
             s.push_str(db);
         }
         s
+    }
+
+    /// Server-side limits for every session of this connection, read from
+    /// `options` (`statement_timeout`, `lock_timeout`,
+    /// `idle_in_transaction_timeout`, in seconds; `0` turns one off).
+    ///
+    /// Production connections get a lock timeout and an idle-in-transaction
+    /// timeout by default, so a statement from the editor cannot queue
+    /// behind a lock (and pile the application's queries up behind it), and
+    /// a forgotten open transaction cannot hold locks for hours. There is no
+    /// default statement timeout: it would also cut long exports.
+    pub fn session_timeouts(&self) -> SessionTimeouts {
+        let production = self.environment == Environment::Production;
+        let read = |key: &str, default: Option<u32>| match self.option(key) {
+            Some(v) => v.trim().parse::<u32>().ok().filter(|&n| n > 0),
+            None => default,
+        };
+        SessionTimeouts {
+            statement_secs: read(OPT_STATEMENT_TIMEOUT, None),
+            lock_secs: read(OPT_LOCK_TIMEOUT, production.then_some(10)),
+            idle_in_transaction_secs: read(
+                OPT_IDLE_IN_TRANSACTION_TIMEOUT,
+                production.then_some(15 * 60),
+            ),
+        }
     }
 
     /// Check the fields a driver needs before trying to connect.
@@ -502,7 +553,37 @@ impl fmt::Debug for ConnectionConfig {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn identity_is_the_id_or_the_target_without_password() {
+        let mut c = ConnectionConfig::new(DriverKind::Postgres);
+        c.host = "db.local".into();
+        c.user = Some("app".into());
+        c.password = Some("secret".into());
+        c.database = Some("shop".into());
+        assert_eq!(c.identity(), "postgres://app@db.local:5432/shop");
+        assert!(!c.identity().contains("secret"));
+        c.id = "abc".into();
+        assert_eq!(c.identity(), "abc");
+    }
+
     use super::*;
+
+    #[test]
+    fn session_timeouts_default_on_production_only() {
+        let mut c = ConnectionConfig::new(DriverKind::Postgres);
+        assert_eq!(c.session_timeouts(), SessionTimeouts::default());
+        c.environment = Environment::Production;
+        let t = c.session_timeouts();
+        assert_eq!(t.lock_secs, Some(10));
+        assert_eq!(t.idle_in_transaction_secs, Some(900));
+        assert_eq!(t.statement_secs, None);
+        c.options.insert(OPT_LOCK_TIMEOUT.into(), "0".into());
+        c.options.insert(OPT_STATEMENT_TIMEOUT.into(), "60".into());
+        let t = c.session_timeouts();
+        assert_eq!(t.lock_secs, None, "0 turns the default off");
+        assert_eq!(t.statement_secs, Some(60));
+    }
 
     #[test]
     fn parses_postgres_url() {

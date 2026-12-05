@@ -6,9 +6,8 @@
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 use tabula_core::{Connection, DriverKind, Error};
 use tabula_meta::{
@@ -578,34 +577,22 @@ fn confirm_drop(
         return;
     };
     let this = cx.entity().downgrade();
-    window.open_alert_dialog(cx, move |alert, _, cx| {
-        let this = this.clone();
+    let production = ctx.source.environment == tabula_core::Environment::Production;
+    let spec = crate::confirm::TypedConfirm {
+        title: format!("Drop {} {}?", r.kind.label(), r.name),
+        message: format!(
+            "This runs the statement below on {}{}. It cannot be undone.",
+            ctx.source.display_name(),
+            if production { " (PRODUCTION)" } else { "" }
+        ),
+        sql: Some(sql.clone()),
+        expected: r.name.clone(),
+        ok_label: "Drop".into(),
+    };
+    crate::confirm::confirm_typed(window, cx, spec, move |window, cx| {
         let (ctx, r, sql) = (ctx.clone(), r.clone(), sql.clone());
-        let code_bg = cx.theme().muted;
-        alert
-            .ok_variant(ButtonVariant::Danger)
-            .title(format!("Drop {} {}?", r.kind.label(), r.name))
-            .description(
-                v_flex()
-                    .gap_2()
-                    .child("This runs the statement below. It cannot be undone.")
-                    .child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(code_bg)
-                            .font_family("monospace")
-                            .child(sql.clone()),
-                    ),
-            )
-            .show_cancel(true)
-            .ok_text("Drop")
-            .on_ok(move |_, window, cx| {
-                let (ctx, r, sql) = (ctx.clone(), r.clone(), sql.clone());
-                this.update(cx, |_, cx| run_drop(ctx, r, sql, window, cx))
-                    .ok();
-                true
-            })
+        this.update(cx, |_, cx| run_drop(ctx, r, sql, window, cx))
+            .ok();
     });
 }
 
@@ -616,6 +603,11 @@ fn run_drop(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    // A DROP can wait on a lock for a long time: say it is under way.
+    window.push_notification(
+        Notification::info(format!("Dropping {} {}…", r.kind.label(), r.name)),
+        cx,
+    );
     cx.spawn_in(window, async move |_, cx| {
         let open_ctx = ctx.clone();
         let database = r.database.clone();

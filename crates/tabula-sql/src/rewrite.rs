@@ -35,6 +35,12 @@ pub enum FilterOp {
     Lte,
     IsNull,
     IsNotNull,
+    /// JSON document has the path in `value` (`a.b.0`), or, written
+    /// `a.b = x`, the path holds `x` (compared as text).
+    JsonPath,
+    /// Array (PostgreSQL array or JSON array) has an element equal to
+    /// `value`.
+    HasItem,
     /// Keep rows whose value is one of these; `None` stands for NULL, so the
     /// grid's checklist filter maps to `(col IS NULL OR col IN (...))`.
     /// `ColumnFilterSpec::value` is ignored. An empty list matches no rows.
@@ -176,6 +182,80 @@ fn in_list(dialect: Dialect, col: &str, values: &[&str]) -> String {
     }
 }
 
+/// `a.b.0 = x` → (`["a","b","0"]`, `Some("x")`); `a.b` → (path, `None`).
+/// A leading `$` / `$.` and surrounding spaces are ignored.
+pub fn split_json_filter(value: &str) -> (Vec<String>, Option<String>) {
+    let (path, wanted) = match value.split_once('=') {
+        Some((p, v)) => (p, Some(v.trim().trim_matches('"').to_owned())),
+        None => (value, None),
+    };
+    let path = path.trim().trim_start_matches('$').trim_start_matches('.');
+    let segments = path
+        .split('.')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (segments, wanted)
+}
+
+fn json_path_sql(dialect: Dialect, col: &str, value: &str) -> String {
+    let (path, wanted) = split_json_filter(value);
+    let extracted = match dialect {
+        Dialect::Postgres | Dialect::Generic => {
+            let items: Vec<String> = path
+                .iter()
+                .map(|p| format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            format!(
+                "(CAST({col} AS jsonb) #>> {})",
+                quote_literal(dialect, &format!("{{{}}}", items.join(",")))
+            )
+        }
+        Dialect::MySql | Dialect::Sqlite => {
+            let mut jp = String::from("$");
+            for p in &path {
+                if p.chars().all(|c| c.is_ascii_digit()) {
+                    jp.push_str(&format!("[{p}]"));
+                } else {
+                    jp.push_str(&format!(".\"{}\"", p.replace('"', "\\\"")));
+                }
+            }
+            let lit = quote_literal(dialect, &jp);
+            if dialect == Dialect::MySql {
+                format!("JSON_UNQUOTE(JSON_EXTRACT({col}, {lit}))")
+            } else {
+                format!("json_extract({col}, {lit})")
+            }
+        }
+    };
+    match wanted {
+        Some(w) => format!("{extracted} = {}", quote_literal(dialect, &w)),
+        None => format!("{extracted} IS NOT NULL"),
+    }
+}
+
+fn has_item_sql(dialect: Dialect, col: &str, value: &str) -> String {
+    let lit = quote_literal(dialect, value.trim());
+    match dialect {
+        // Arrays of any element type compare as text; JSON arrays by element.
+        Dialect::Postgres | Dialect::Generic => format!(
+            "(CASE WHEN pg_typeof({col})::text LIKE '%[]' \
+             THEN {lit} = ANY(CAST(CAST({col} AS text) AS text[])) \
+             ELSE jsonb_typeof(CAST(CAST({col} AS text) AS jsonb)) = 'array' AND EXISTS \
+             (SELECT 1 FROM jsonb_array_elements_text(CAST(CAST({col} AS text) AS jsonb)) e \
+             WHERE e = {lit}) END)"
+        ),
+        // A string element, or a number / literal typed as JSON.
+        Dialect::MySql => format!(
+            "(JSON_CONTAINS({col}, JSON_QUOTE({lit})) OR \
+             JSON_CONTAINS({col}, IF(JSON_VALID({lit}), {lit}, JSON_QUOTE({lit}))))"
+        ),
+        Dialect::Sqlite => {
+            format!("EXISTS (SELECT 1 FROM json_each({col}) WHERE CAST(value AS TEXT) = {lit})")
+        }
+    }
+}
+
 fn filter_to_sql(dialect: Dialect, filter: &ColumnFilterSpec) -> String {
     let col = quote_ident(dialect, &filter.column);
     let v = filter.value.as_str();
@@ -193,6 +273,8 @@ fn filter_to_sql(dialect: Dialect, filter: &ColumnFilterSpec) -> String {
         FilterOp::NotContains => like(format!("%{}%", like_escape(v)), true),
         FilterOp::StartsWith => like(format!("{}%", like_escape(v)), false),
         FilterOp::EndsWith => like(format!("%{}", like_escape(v)), false),
+        FilterOp::JsonPath => json_path_sql(dialect, &col, v),
+        FilterOp::HasItem => has_item_sql(dialect, &col, v),
         FilterOp::In(values) => {
             let present: Vec<&str> = values.iter().flatten().map(String::as_str).collect();
             let has_null = values.iter().any(Option::is_none);
@@ -283,6 +365,47 @@ pub fn rewrite_query(
     )
 }
 
+/// One page of `base_sql` by keyset ("seek") pagination: ordered by the
+/// key columns and starting after the key of the previous page's last row.
+/// Unlike `OFFSET`, the server does not read and throw away every row of the
+/// earlier pages, so a deep page costs as much as the first one.
+///
+/// `after` holds the previous page's last key, one value per key column, as
+/// text literals (the server converts them to the column types); `None`
+/// fetches the first page.
+pub fn rewrite_query_keyset(
+    dialect: Dialect,
+    base_sql: &str,
+    filters: &[ColumnFilterSpec],
+    key_columns: &[String],
+    after: Option<&[String]>,
+    limit: usize,
+) -> String {
+    let keys: Vec<String> = key_columns
+        .iter()
+        .map(|c| quote_ident(dialect, c))
+        .collect();
+    let mut conditions: Vec<String> = filters.iter().map(|f| filter_to_sql(dialect, f)).collect();
+    if let Some(after) = after {
+        let values: Vec<String> = after.iter().map(|v| quote_literal(dialect, v)).collect();
+        conditions.push(if keys.len() == 1 {
+            format!("{} > {}", keys[0], values[0])
+        } else {
+            format!("({}) > ({})", keys.join(", "), values.join(", "))
+        });
+    }
+    let where_sql = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    format!(
+        "SELECT * FROM ({}) _tabula_q{where_sql} ORDER BY {} LIMIT {limit}",
+        subquery_body(dialect, base_sql),
+        keys.join(", "),
+    )
+}
+
 /// Build a direct `SELECT * FROM schema.table` query with server-side `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET`.
 pub fn build_table_query(
     dialect: Dialect,
@@ -309,6 +432,51 @@ pub fn build_table_query(
     )
 }
 
+/// The query of a table's data view: `SELECT *` with the condition and order
+/// the user typed in the view's toolbar. A leading `WHERE` / `ORDER BY`
+/// keyword and a trailing `;` are tolerated.
+pub fn table_view_query(
+    dialect: Dialect,
+    schema: Option<&str>,
+    table: &str,
+    condition: &str,
+    order: &str,
+    limit: Option<usize>,
+) -> String {
+    let mut sql = build_table_query(dialect, schema, table, &[], None, None, None);
+    let condition = strip_keyword(condition, &["where"]);
+    if !condition.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(condition);
+    }
+    let order = strip_keyword(order, &["order", "by"]);
+    if !order.is_empty() {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(order);
+    }
+    sql.push_str(&limit_offset_clause(dialect, limit, None));
+    sql
+}
+
+/// `text` trimmed, without a trailing `;` and without the leading `words`
+/// (matched case-insensitively, in order).
+fn strip_keyword<'a>(text: &'a str, words: &[&str]) -> &'a str {
+    let mut rest = text.trim().trim_end_matches(';').trim();
+    for word in words {
+        let head = rest.get(..word.len());
+        let boundary = rest[word.len().min(rest.len())..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace);
+        if head.is_some_and(|h| h.eq_ignore_ascii_case(word)) && boundary {
+            rest = rest[word.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
 /// Build a `SELECT count(*)` query for an arbitrary base query with filters applied.
 pub fn build_count_query(dialect: Dialect, base_sql: &str, filters: &[ColumnFilterSpec]) -> String {
     format!(
@@ -319,8 +487,66 @@ pub fn build_count_query(dialect: Dialect, base_sql: &str, filters: &[ColumnFilt
 }
 
 #[cfg(test)]
+mod table_view_tests {
+    use super::*;
+
+    #[test]
+    fn data_view_query_takes_typed_condition_and_order() {
+        let q = |c: &str, o: &str| {
+            table_view_query(Dialect::Postgres, Some("public"), "orders", c, o, Some(500))
+        };
+        assert_eq!(q("", ""), r#"SELECT * FROM "public"."orders" LIMIT 500"#);
+        assert_eq!(
+            q("WHERE total > 10;", "order by id DESC"),
+            r#"SELECT * FROM "public"."orders" WHERE total > 10 ORDER BY id DESC LIMIT 500"#
+        );
+        // A column that merely starts with the keyword is kept.
+        assert_eq!(
+            q("whereabouts = 1", "orderly"),
+            r#"SELECT * FROM "public"."orders" WHERE whereabouts = 1 ORDER BY orderly LIMIT 500"#
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyset_first_and_next_page() {
+        let first = rewrite_query_keyset(
+            Dialect::Postgres,
+            "SELECT * FROM orders;",
+            &[],
+            &["id".into()],
+            None,
+            500,
+        );
+        assert_eq!(
+            first,
+            "SELECT * FROM (\nSELECT * FROM orders\n) _tabula_q ORDER BY \"id\" LIMIT 500"
+        );
+        let next = rewrite_query_keyset(
+            Dialect::MySql,
+            "SELECT * FROM t",
+            &[ColumnFilterSpec {
+                column: "kind".into(),
+                op: FilterOp::Equals,
+                value: "a".into(),
+            }],
+            &["a".into(), "b".into()],
+            Some(&["1".into(), "it's".into()]),
+            100,
+        );
+        assert!(
+            next.ends_with(
+                "WHERE `kind` = 'a' AND (`a`, `b`) > ('1', 'it''s') ORDER BY `a`, `b` LIMIT 100"
+            ) || next.ends_with(
+                "WHERE `kind` = 'a' AND (`a`, `b`) > ('1', 'it\\'s') ORDER BY `a`, `b` LIMIT 100"
+            ),
+            "{next}"
+        );
+    }
 
     const ALL: [Dialect; 4] = [
         Dialect::Generic,
@@ -639,6 +865,50 @@ mod tests {
         assert_eq!(
             sq,
             "CASE WHEN typeof(\"c\") IN ('integer', 'real') THEN \"c\" IN (1, 2.5) ELSE \"c\" IN ('1', '2.5') END"
+        );
+    }
+
+    #[test]
+    fn json_filters_reach_the_server() {
+        use super::split_json_filter;
+        assert_eq!(
+            split_json_filter("$.stats.likes = 3"),
+            (vec!["stats".into(), "likes".into()], Some("3".into()))
+        );
+        assert_eq!(split_json_filter(" a "), (vec!["a".into()], None));
+        let path = |d, v: &str| {
+            super::filter_to_sql(
+                d,
+                &ColumnFilterSpec {
+                    column: "meta".into(),
+                    op: FilterOp::JsonPath,
+                    value: v.into(),
+                },
+            )
+        };
+        assert_eq!(
+            path(Dialect::Postgres, "stats.views = 12"),
+            r#"(CAST("meta" AS jsonb) #>> '{"stats","views"}') = '12'"#
+        );
+        assert_eq!(
+            path(Dialect::MySql, "sizes.0"),
+            r#"JSON_UNQUOTE(JSON_EXTRACT(`meta`, '$."sizes"[0]')) IS NOT NULL"#
+        );
+        assert_eq!(
+            path(Dialect::Sqlite, "a"),
+            r#"json_extract("meta", '$."a"') IS NOT NULL"#
+        );
+        let item = super::filter_to_sql(
+            Dialect::Sqlite,
+            &ColumnFilterSpec {
+                column: "tags".into(),
+                op: FilterOp::HasItem,
+                value: "x".into(),
+            },
+        );
+        assert_eq!(
+            item,
+            r#"EXISTS (SELECT 1 FROM json_each("tags") WHERE CAST(value AS TEXT) = 'x')"#
         );
     }
 }

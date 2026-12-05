@@ -89,6 +89,19 @@ pub struct QuerySettings {
     /// Saving an edited row also checks the edited columns still hold the
     /// values that were loaded (optimistic locking).
     pub detect_concurrent_changes: bool,
+    /// Open tables as a console (SQL editor above the grid) instead of the
+    /// data view.
+    pub open_tables_as_console: bool,
+    /// Rows a query result keeps in memory; the rest are skipped (use
+    /// Export to get every row). `0` = no limit.
+    pub max_result_rows: u32,
+    /// Warn when a transaction has been open this many minutes (it may be
+    /// holding locks). `0` = never.
+    pub transaction_warn_minutes: u32,
+    /// Count every matching row (`COUNT(*)`) when paging on the server.
+    /// Off: the count runs only when asked, since on a large table it scans
+    /// the whole table.
+    pub auto_count_rows: bool,
 }
 
 impl Default for QuerySettings {
@@ -99,6 +112,10 @@ impl Default for QuerySettings {
             confirm_production_writes: true,
             manual_transactions: false,
             detect_concurrent_changes: true,
+            open_tables_as_console: false,
+            max_result_rows: 100_000,
+            transaction_warn_minutes: 5,
+            auto_count_rows: false,
         }
     }
 }
@@ -243,6 +260,10 @@ impl Settings {
         a.editor_font_size = clamp_or(a.editor_font_size, 8.0, 32.0, 13.0);
         a.editor_font_family = a.editor_font_family.trim().to_owned();
         self.query.open_table_limit = self.query.open_table_limit.clamp(1, 1_000_000);
+        if self.query.max_result_rows != 0 {
+            self.query.max_result_rows = self.query.max_result_rows.clamp(1_000, 10_000_000);
+        }
+        self.query.transaction_warn_minutes = self.query.transaction_warn_minutes.min(24 * 60);
         let ai = &mut self.ai;
         ai.model = ai.model.trim().to_owned();
         ai.base_url = ai.base_url.trim().to_owned();

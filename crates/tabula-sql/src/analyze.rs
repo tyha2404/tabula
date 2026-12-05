@@ -31,6 +31,10 @@ pub struct Analysis {
     pub modifies: bool,
     /// Why the statement deserves a confirmation, if it does.
     pub danger: Option<String>,
+    /// MySQL/MariaDB commits the open transaction before (and after) this
+    /// statement: earlier writes become final and ROLLBACK cannot undo
+    /// them, nor the statement itself.
+    pub implicit_commit: bool,
 }
 
 /// Classify one statement (as produced by [`crate::split`]).
@@ -109,11 +113,26 @@ pub fn analyze(sql: &str, dialect: Dialect) -> Analysis {
         StatementKind::Other => !matches!(keyword.as_str(), "SET" | "USE" | "RESET" | "SHOW" | ""),
     };
 
+    let implicit_commit = dialect == Dialect::MySql
+        && match kind {
+            // CREATE/DROP TEMPORARY TABLE stay inside the transaction.
+            StatementKind::Ddl => {
+                !(matches!(keyword.as_str(), "CREATE" | "DROP")
+                    && words.word(main_ix + 1).as_deref() == Some("TEMPORARY"))
+            }
+            _ => match keyword.as_str() {
+                "LOCK" => words.word(main_ix + 1).as_deref() != Some("INSTANCE"),
+                "ANALYZE" | "OPTIMIZE" | "REPAIR" | "FLUSH" | "CACHE" => true,
+                _ => false,
+            },
+        };
+
     Analysis {
         kind,
         keyword,
         modifies,
         danger,
+        implicit_commit,
     }
 }
 
@@ -276,6 +295,34 @@ mod tests {
 
     fn a(sql: &str) -> Analysis {
         analyze(sql, Dialect::Postgres)
+    }
+
+    #[test]
+    fn mysql_ddl_commits_implicitly() {
+        let m = |sql| analyze(sql, Dialect::MySql).implicit_commit;
+        for sql in [
+            "ALTER TABLE t ADD c int",
+            "create index i on t(c)",
+            "DROP TABLE t",
+            "TRUNCATE t",
+            "RENAME TABLE a TO b",
+            "GRANT SELECT ON t TO u",
+            "LOCK TABLES t WRITE",
+            "OPTIMIZE TABLE t",
+        ] {
+            assert!(m(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TEMPORARY TABLE x (a int)",
+            "DROP TEMPORARY TABLE x",
+            "DELETE FROM t WHERE id = 1",
+            "SELECT 1",
+            "SET autocommit = 0",
+        ] {
+            assert!(!m(sql), "{sql}");
+        }
+        // PostgreSQL DDL is transactional.
+        assert!(!a("ALTER TABLE t ADD c int").implicit_commit);
     }
 
     #[test]

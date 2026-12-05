@@ -27,6 +27,7 @@ dirs = "7"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
 lsp-types = { version = "0.97", features = ["proposed"] }
 anyhow.workspace = true
 futures.workspace = true

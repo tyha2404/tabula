@@ -16,15 +16,15 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tabula_config::{SavedConsole, SavedConsoles};
 use tabula_core::{Connection, ConnectionConfig};
 
-use crate::ai::{AiMode, AiPanel};
+use crate::ai::{AiChat, AiChatEvent};
 use crate::bookmarks::BookmarksPanel;
 use crate::connection_manager::{Choice, ConnectionManager, ManagerEvent};
 use crate::connections::{self, Connections, Source, environment_color};
@@ -49,7 +49,7 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 
 const WELCOME_SQL: &str = concat!(
     "-- Welcome to Tabula.\n",
-    "-- Pick a connection in the toolbar (or create one with Connections…).\n",
+    "-- Pick a connection in the toolbar (or create one with Connections).\n",
     "--   ",
     crate::primary_label!("Enter"),
     "        run the statement at the cursor (or the selection)\n",
@@ -80,7 +80,7 @@ enum SourceState {
         source: Arc<Source>,
         version: String,
         /// Session used by the explorer.
-        _meta: Arc<dyn Connection>,
+        meta: Arc<dyn Connection>,
     },
     Failed(String),
 }
@@ -91,6 +91,12 @@ pub struct Workspace {
     manager: Entity<ConnectionManager>,
     explorer: Entity<Explorer>,
     databases: Entity<Databases>,
+    /// AI assistant docked on the right.
+    ai: Entity<AiChat>,
+    ai_open: bool,
+    /// Scroll position of the tab strip, and the tab last scrolled into view.
+    tab_scroll: ScrollHandle,
+    tab_shown: std::cell::Cell<Option<usize>>,
     history: Entity<QueryHistory>,
     history_panel: Entity<HistoryPanel>,
     settings_panel: Entity<SettingsPanel>,
@@ -103,9 +109,11 @@ pub struct Workspace {
     bookmarks_panel: Option<WeakEntity<BookmarksPanel>>,
     /// The tool tab shown instead of the active console.
     active_tool: Option<usize>,
-    next_console_number: usize,
     source: SourceState,
     autosave: Option<Task<()>>,
+    /// Bumped on every connect / disconnect, so a watcher of an older
+    /// connection stops instead of acting on the current one.
+    conn_gen: u64,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -124,6 +132,7 @@ impl Workspace {
         let history = cx.new(QueryHistory::load);
         let history_panel = cx.new(|cx| HistoryPanel::new(history.clone(), window, cx));
         let settings_panel = cx.new(|cx| SettingsPanel::new(window, cx));
+        let ai = cx.new(|cx| AiChat::new(window, cx));
 
         let subscriptions = vec![
             cx.subscribe_in(
@@ -154,14 +163,13 @@ impl Workspace {
                             schema,
                             table,
                         } => this.open_table(database.clone(), schema, table, window, cx),
-                        // Work in the focused database: switch the active console.
-                        ExplorerEvent::Focus(Some(database)) => {
-                            let database = Some(database.clone());
-                            this.active_console()
-                                .clone()
-                                .update(cx, |c, cx| c.set_database(database, window, cx));
+                        // Work in the picked database: switch the active console
+                        // (the explorer and the assistant follow it; a console
+                        // that refuses keeps them where they were).
+                        ExplorerEvent::Focus(database) => {
+                            this.active_tool = None;
+                            this.focus_database(database.clone(), window, cx);
                         }
-                        ExplorerEvent::Focus(None) => {}
                         ExplorerEvent::Object(action) => {
                             crate::objects::handle(this, action.clone(), window, cx)
                         }
@@ -187,6 +195,10 @@ impl Workspace {
                         HistoryEvent::Insert(sql) => (sql.clone(), false),
                         HistoryEvent::Run(sql) => (sql.clone(), true),
                     };
+                    // A table data view has no editor to show the SQL in.
+                    if this.active_console().read(cx).is_table_view() {
+                        this.new_console(window, cx);
+                    }
                     let console = this.active_console().clone();
                     console.update(cx, |c, cx| {
                         c.insert_statement(&sql, window, cx);
@@ -194,6 +206,20 @@ impl Workspace {
                             c.run_statement(window, cx);
                         }
                     });
+                },
+            ),
+            cx.subscribe_in(
+                &ai,
+                window,
+                |this, _, event: &AiChatEvent, window, cx| match event {
+                    AiChatEvent::Insert { database, sql, run } => {
+                        this.sql_to_database(database.clone(), sql.clone(), *run, window, cx)
+                    }
+                    AiChatEvent::OpenSettings => this.open_ai_settings(window, cx),
+                    AiChatEvent::Close => {
+                        this.ai_open = false;
+                        cx.notify();
+                    }
                 },
             ),
             cx.observe_in(&connections, window, |this, connections, window, cx| {
@@ -214,6 +240,10 @@ impl Workspace {
             manager,
             explorer,
             databases,
+            ai,
+            ai_open: false,
+            tab_scroll: ScrollHandle::new(),
+            tab_shown: std::cell::Cell::new(None),
             history,
             history_panel,
             settings_panel,
@@ -223,12 +253,21 @@ impl Workspace {
             tools: Vec::new(),
             bookmarks_panel: None,
             active_tool: None,
-            next_console_number: 1,
             source: SourceState::Disconnected,
             autosave: None,
+            conn_gen: 0,
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
+        this._subscriptions.push(cx.on_app_quit(|this, cx| {
+            // A pending autosave would be lost on quit: write now.
+            this.autosave = None;
+            let saved = this.saved_consoles(cx);
+            if let Err(e) = saved.save(&SavedConsoles::default_path()) {
+                tracing::warn!("cannot save consoles: {e}");
+            }
+            async {}
+        }));
 
         // Restore the consoles of the previous session.
         let saved = SavedConsoles::load(&SavedConsoles::default_path());
@@ -241,14 +280,30 @@ impl Workspace {
                 cx,
             );
             if let Some(table) = console.table.clone() {
+                let as_console = settings(cx).query.open_tables_as_console;
                 this.active_console()
-                    .update(cx, |c, _| c.table = Some(table));
+                    .update(cx, |c, cx| match table.split_once('.') {
+                        // Data views come back as data views (reloaded on connect).
+                        Some((schema, name)) if !as_console => c.set_table_view(
+                            schema,
+                            name,
+                            &console.filter,
+                            &console.order,
+                            window,
+                            cx,
+                        ),
+                        _ => c.table = Some(table),
+                    });
             }
+            let connection = console.connection.clone();
+            this.active_console()
+                .update(cx, |c, _| c.connection = connection);
         }
         if this.consoles.is_empty() {
             this.add_console(None, WELCOME_SQL, None, window, cx);
         }
         this.active = saved.active.min(this.consoles.len() - 1);
+        this.sync_focus(cx);
 
         if let Some(e) = cx.try_global::<settings::SettingsLoadError>() {
             let message = format!("Settings could not be read, defaults are in use: {}", e.0);
@@ -282,8 +337,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let title = title.unwrap_or_else(|| format!("Console {}", self.next_console_number));
-        self.next_console_number += 1;
+        // The lowest free number, so table and tool tabs do not leave gaps.
+        let title = title.unwrap_or_else(|| {
+            let n = (1..)
+                .find(|n| {
+                    let name = format!("Console {n}");
+                    !self
+                        .consoles
+                        .iter()
+                        .any(|c| c.read(cx).title.as_ref() == name)
+                })
+                .unwrap_or(1);
+            format!("Console {n}")
+        });
         let (databases, history) = (self.databases.clone(), self.history.clone());
         let console =
             cx.new(|cx| ConsoleTab::new(title, text, database, databases, history, window, cx));
@@ -294,8 +360,13 @@ impl Workspace {
         self._subscriptions.push(cx.subscribe_in(
             &console,
             window,
-            |this, _, event: &ConsoleEvent, window, cx| match event {
+            |this, console, event: &ConsoleEvent, window, cx| match event {
                 ConsoleEvent::TextChanged => this.schedule_autosave(cx),
+                ConsoleEvent::DatabaseChanged => {
+                    if console == this.active_console() {
+                        this.sync_focus(cx);
+                    }
+                }
                 ConsoleEvent::OpenQuery {
                     title,
                     sql,
@@ -309,6 +380,16 @@ impl Workspace {
                         c.insert_statement(&sql, window, cx);
                         c.run_sql(sql, window, cx);
                     });
+                }
+                ConsoleEvent::OpenInConsole { sql, database } => {
+                    this.add_console(None, "", None, window, cx);
+                    let console = this.active_console().clone();
+                    let (sql, database) = (sql.clone(), database.clone());
+                    console.update(cx, |c, cx| {
+                        c.set_database(database, window, cx);
+                        c.insert_statement(&sql, window, cx);
+                    });
+                    this.schedule_autosave(cx);
                 }
                 ConsoleEvent::ExportAll {
                     sql,
@@ -324,6 +405,7 @@ impl Workspace {
         self.active_tool = None;
         self.active = self.consoles.len() - 1;
         self.schedule_autosave(cx);
+        self.sync_focus(cx);
         cx.notify();
     }
 
@@ -352,7 +434,17 @@ impl Workspace {
         self.active_tool = None;
         self.active = ix.min(self.consoles.len() - 1);
         self.schedule_autosave(cx);
+        self.sync_focus(cx);
         cx.notify();
+    }
+
+    /// The explorer and the assistant follow the active console's database.
+    fn sync_focus(&mut self, cx: &mut Context<Self>) {
+        let database = self.active_console().read(cx).database();
+        self.explorer
+            .update(cx, |e, cx| e.follow_console(database.clone(), cx));
+        let ctx = self.tool_context();
+        self.ai.update(cx, |a, cx| a.set_target(ctx, database, cx));
     }
 
     /// Close a console, confirming first if it holds an open transaction.
@@ -398,7 +490,6 @@ impl Workspace {
         console.update(cx, |c, cx| c.set_source(None, cx)); // closes its session
         self.consoles.remove(ix);
         if self.consoles.is_empty() {
-            self.next_console_number = 1;
             self.add_console(None, "", None, window, cx);
         }
         if self.active >= ix && self.active > 0 {
@@ -566,9 +657,9 @@ impl Workspace {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(Input::new(&name))
-                        .child(Input::new(&folder))
-                        .child(Input::new(&tags)),
+                        .child(Input::new(&name).small())
+                        .child(Input::new(&folder).small())
+                        .child(Input::new(&tags).small()),
                 )
                 .footer(
                     h_flex().w_full().justify_end().child(
@@ -585,23 +676,77 @@ impl Workspace {
         });
     }
 
+    /// Ctrl+I: show the assistant, seeded with the console's current
+    /// statement (or focus its input).
     pub fn open_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ctx) = self.require_tool_context(window, cx) else {
-            return;
-        };
         let text = self
             .active_console()
             .read(cx)
             .current_statement(cx)
             .unwrap_or_default();
-        let mode = if text.is_empty() {
-            AiMode::Generate
+        // The shortcut toggles the panel when there is nothing to ask about.
+        // and when the box already holds this statement (pressed again).
+        let asked = self.ai.read(cx).input_text(cx);
+        if self.ai_open && (text.trim().is_empty() || asked.trim() == text.trim()) {
+            self.ai_open = false;
+            cx.notify();
+            return;
+        }
+        self.ai_open = true;
+        self.sync_focus(cx);
+        self.ai.update(cx, |a, cx| a.seed(text, window, cx));
+        cx.notify();
+    }
+
+    /// Work in `database`: a plain console switches to it; a console opened
+    /// for a table keeps its database (its SQL names that table), so another
+    /// console of `database` is shown, or a new one is opened.
+    fn focus_database(&mut self, database: String, window: &mut Window, cx: &mut Context<Self>) {
+        let database = Some(database);
+        let console = self.active_console().clone();
+        if console.read(cx).table.is_none() {
+            console.update(cx, |c, cx| c.set_database(database, window, cx));
         } else {
-            AiMode::Explain
-        };
-        self.open_tool("ai", "AI Assistant", window, cx, move |window, cx| {
-            cx.new(|cx| AiPanel::new(ctx, mode, text, window, cx))
-        });
+            let fits = |c: &Entity<ConsoleTab>, cx: &App| {
+                let c = c.read(cx);
+                c.table.is_none() && c.effective_database(cx) == database
+            };
+            match self.consoles.iter().position(|c| fits(c, cx)) {
+                Some(ix) => self.activate(ix, cx),
+                None => {
+                    self.add_console(None, "", None, window, cx);
+                    self.active_console()
+                        .clone()
+                        .update(cx, |c, cx| c.set_database(database, window, cx));
+                }
+            }
+        }
+        self.sync_focus(cx);
+    }
+
+    /// Put SQL from the assistant in a console of `database`: the active
+    /// one when it works there, another one that does, or a new one.
+    fn sql_to_database(
+        &mut self,
+        database: Option<String>,
+        sql: String,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let uses = |c: &Entity<ConsoleTab>, cx: &App| c.read(cx).database() == database;
+        if !uses(self.active_console(), cx) {
+            match self.consoles.iter().position(|c| uses(c, cx)) {
+                Some(ix) => self.activate(ix, cx),
+                None => {
+                    self.add_console(None, "", None, window, cx);
+                    let console = self.active_console().clone();
+                    let database = database.clone();
+                    console.update(cx, |c, cx| c.set_database(database, window, cx));
+                }
+            }
+        }
+        self.sql_to_console(None, sql, run, window, cx);
     }
 
     /// DDL & DML viewer backed by the metadata catalog.
@@ -619,8 +764,16 @@ impl Workspace {
         let Some(ctx) = self.require_tool_context(window, cx) else {
             return;
         };
-        self.open_tool("er-diagram", "ER Diagram", window, cx, move |window, cx| {
-            cx.new(|cx| DiagramPanel::new(ctx, window, cx))
+        // One diagram tab per database (each keeps its own layout).
+        let database = self.explorer.read(cx).focus(cx);
+        let default = self.databases.read(cx).default_name().map(str::to_owned);
+        let database = database.filter(|d| Some(d) != default.as_ref());
+        let (key, title) = match &database {
+            Some(db) => (format!("er-diagram:{db}"), format!("ER Diagram · {db}")),
+            None => ("er-diagram".to_owned(), "ER Diagram".to_owned()),
+        };
+        self.open_tool(key, title, window, cx, move |window, cx| {
+            cx.new(|cx| DiagramPanel::new(ctx, database, window, cx))
         });
     }
 
@@ -670,7 +823,17 @@ impl Workspace {
     }
 
     fn save_consoles(&mut self, cx: &mut Context<Self>) {
-        let saved = SavedConsoles {
+        let saved = self.saved_consoles(cx);
+        cx.background_spawn(async move {
+            if let Err(e) = saved.save(&SavedConsoles::default_path()) {
+                tracing::warn!("cannot save consoles: {e}");
+            }
+        })
+        .detach();
+    }
+
+    fn saved_consoles(&self, cx: &App) -> SavedConsoles {
+        SavedConsoles {
             active: self.active,
             consoles: self
                 .consoles
@@ -682,16 +845,13 @@ impl Workspace {
                         text: c.text(cx),
                         database: c.database(),
                         table: c.table.clone(),
+                        filter: c.table_filters(cx).map(|f| f.0).unwrap_or_default(),
+                        order: c.table_filters(cx).map(|f| f.1).unwrap_or_default(),
+                        connection: c.connection.clone(),
                     }
                 })
                 .collect(),
-        };
-        cx.background_spawn(async move {
-            if let Err(e) = saved.save(&SavedConsoles::default_path()) {
-                tracing::warn!("cannot save consoles: {e}");
-            }
-        })
-        .detach();
+        }
     }
 
     // ----- data source ----------------------------------------------------
@@ -792,21 +952,98 @@ impl Workspace {
                             d.set_source(Some((source.clone(), meta.clone())), cx)
                         });
                         this.explorer.update(cx, |e, cx| e.reset(cx));
+                        let identity = source.identity();
                         for console in &this.consoles {
                             let source = source.clone();
-                            console.update(cx, |c, cx| c.set_source(Some(source), cx));
+                            console.update(cx, |c, cx| {
+                                c.set_source(Some(source), cx);
+                                // Restored data views show their rows again,
+                                // but only on the connection they came from.
+                                if c.shows_other_connection(&identity, cx) {
+                                    c.note_other_connection(cx);
+                                } else if c.needs_reload(cx) {
+                                    c.refresh_table(window, cx);
+                                }
+                            });
                         }
+                        // A new generation: watchers of the lost connection stop.
+                        this.conn_gen += 1;
+                        let config = ConnectionConfig::clone(&source);
+                        this.watch_connection(meta.clone(), config, window, cx);
                         this.source = SourceState::Connected {
                             source,
                             version,
-                            _meta: meta,
+                            meta,
                         };
+                        this.sync_focus(cx);
                     }
                     Err(e) => this.source = SourceState::Failed(e.to_string()),
                 }
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Watch the explorer's session without sending anything (so no server
+    /// idle timer is reset). Once it is found closed (dropped SSH tunnel,
+    /// server restart), the status bar says so and the connection is
+    /// re-established, but only after no console holds an open transaction:
+    /// reconnecting resets the consoles' sessions, and a transaction that is
+    /// still alive must not be thrown away. Stops when the user disconnects
+    /// or connects elsewhere.
+    fn watch_connection(
+        &mut self,
+        meta: Arc<dyn Connection>,
+        config: ConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+        const ATTEMPTS: u32 = 12;
+        let mut generation = self.conn_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            while !meta.is_closed() {
+                cx.background_executor().timer(EVERY).await;
+                let current = this.update(cx, |this, _| this.conn_gen == generation);
+                if !matches!(current, Ok(true)) {
+                    return;
+                }
+            }
+            tracing::info!("connection to {} lost", config.display_target());
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+            let mut attempts = 0;
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let next = this.update_in(cx, |this, window, cx| {
+                    if this.conn_gen != generation {
+                        return false; // user action, or a reconnect succeeded
+                    }
+                    match this.source {
+                        SourceState::Connecting(_) => return true,
+                        SourceState::Connected { .. } | SourceState::Failed(_) => {}
+                        SourceState::Disconnected => return false,
+                    }
+                    if attempts >= ATTEMPTS {
+                        return false;
+                    }
+                    let busy = this.consoles.iter().any(|c| c.read(cx).in_transaction());
+                    if busy {
+                        return true; // wait until the console has noticed
+                    }
+                    attempts += 1;
+                    tracing::info!("reconnecting (attempt {attempts})");
+                    this.connect_with(config.clone(), window, cx);
+                    generation = this.conn_gen;
+                    true
+                });
+                if !matches!(next, Ok(true)) {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -844,8 +1081,10 @@ impl Workspace {
             console.update(cx, |c, cx| c.set_source(None, cx));
         }
         self.source = SourceState::Disconnected;
+        self.conn_gen += 1;
         self.databases.update(cx, |d, cx| d.set_source(None, cx));
         self.explorer.update(cx, |e, cx| e.reset(cx));
+        self.sync_focus(cx);
         cx.notify();
     }
 
@@ -858,6 +1097,17 @@ impl Workspace {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_panel.update(cx, |p, cx| p.show(window, cx));
+        self.open_settings_dialog(window, cx);
+    }
+
+    /// Settings, scrolled to the AI assistant section (from the assistant).
+    fn open_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_panel
+            .update(cx, |p, cx| p.show_ai(window, cx));
+        self.open_settings_dialog(window, cx);
+    }
+
+    fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = self.settings_panel.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             dialog.title("Settings").w(px(640.)).child(panel.clone())
@@ -953,11 +1203,17 @@ impl Workspace {
         let title = if clash { key.clone() } else { table.to_owned() };
         self.add_console(Some(title), "", None, window, cx);
         let console = self.active_console().clone();
+        let as_console = settings(cx).query.open_tables_as_console;
         console.update(cx, |c, cx| {
-            c.table = Some(key);
             c.set_database(database, window, cx);
-            c.insert_statement(&sql, window, cx);
-            c.run_sql(sql, window, cx);
+            if as_console {
+                c.table = Some(key);
+                c.insert_statement(&sql, window, cx);
+                c.run_sql(sql, window, cx);
+            } else {
+                c.set_table_view(schema, table, "", "", window, cx);
+                c.refresh_table(window, cx);
+            }
         });
         self.schedule_autosave(cx);
     }
@@ -967,10 +1223,15 @@ impl Workspace {
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let connecting = matches!(self.source, SourceState::Connecting(_));
         let connected = matches!(self.source, SourceState::Connected { .. });
+        let ai_open = self.ai_open;
         let has_saved = !self.connections.read(cx).list().is_empty();
         let accent = self
             .active_config()
             .and_then(|c| environment_color(c.environment, cx));
+        let active_kind = self.active_config().map(|c| c.kind).or_else(|| {
+            let id = self.conn_select.read(cx).selected_value()?;
+            self.connections.read(cx).get(id).map(|c| c.kind)
+        });
 
         h_flex()
             .gap_2()
@@ -979,7 +1240,18 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border)
             .when_some(accent, |this, color| this.border_t_2().border_color(color))
-            .child(div().font_semibold().child("Tabula"))
+            .child(
+                h_flex()
+                    .size_5()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(match active_kind {
+                        Some(kind) => crate::assets::driver_icon(kind).size_4(),
+                        None => gpui_kit::component::Icon::new(IconName::Database)
+                            .size_4()
+                            .text_color(cx.theme().muted_foreground),
+                    }),
+            )
             .child(
                 div().w(px(280.)).child(
                     Select::new(&self.conn_select)
@@ -1017,6 +1289,19 @@ impl Workspace {
                     })),
             )
             .child(
+                Button::new("manage")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Database)
+                    .label("Connections")
+                    .tooltip("Add, edit or test saved connections")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let id = this.conn_select.read(cx).selected_value().cloned();
+                        this.open_manager(id, None, window, cx);
+                    })),
+            )
+            .child(div().w_px().h_5().mx_1().bg(cx.theme().border))
+            .child(
                 Button::new("history")
                     .small()
                     .ghost()
@@ -1029,17 +1314,6 @@ impl Workspace {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx))),
             )
-            .child(
-                Button::new("manage")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Database)
-                    .label("Connections…")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let id = this.conn_select.read(cx).selected_value().cloned();
-                        this.open_manager(id, None, window, cx);
-                    })),
-            )
             .child({
                 let ws = cx.entity().downgrade();
                 Button::new("tools-menu")
@@ -1047,6 +1321,7 @@ impl Workspace {
                     .ghost()
                     .icon(IconName::LayoutDashboard)
                     .label("Tools")
+                    .dropdown_caret(true)
                     .dropdown_menu(move |mut menu, _, _| {
                         for (label, open) in TOOL_ENTRIES {
                             let ws = ws.clone();
@@ -1060,6 +1335,27 @@ impl Workspace {
                     })
             })
             .child(div().flex_1())
+            .child(
+                Button::new("ai")
+                    .small()
+                    .outline()
+                    .selected(ai_open)
+                    .icon(IconName::Sparkles)
+                    .label("AI Assistant")
+                    .tooltip(concat!(
+                        "Ask AI about the current statement (",
+                        crate::primary_label!("I"),
+                        ")"
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.ai_open {
+                            this.ai_open = false;
+                            cx.notify();
+                        } else {
+                            this.open_ai(window, cx);
+                        }
+                    })),
+            )
             .child(
                 Button::new("settings")
                     .small()
@@ -1143,14 +1439,30 @@ impl Workspace {
                 }))
         });
 
+        // Bring a newly active tab into view (it may be past the right edge).
+        let active_tab = match self.active_tool {
+            Some(t) => self.consoles.len() + t,
+            None => self.active,
+        };
+        if self.tab_shown.replace(Some(active_tab)) != Some(active_tab) {
+            self.tab_scroll.scroll_to_item(active_tab);
+        }
+
         h_flex()
-            .id("console-tabs")
             .bg(theme.title_bar)
             .border_b_1()
             .border_color(theme.border)
-            .overflow_x_scroll()
-            .children(tabs)
-            .children(tool_tabs)
+            .min_w_0()
+            .child(
+                h_flex()
+                    .id("console-tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.tab_scroll)
+                    .children(tabs.map(|t| t.flex_shrink_0()))
+                    .children(tool_tabs.map(|t| t.flex_shrink_0())),
+            )
             .child(
                 Button::new("new-console")
                     .xsmall()
@@ -1170,9 +1482,15 @@ impl Workspace {
                 (format!("Connecting to {name}…"), theme.muted_foreground)
             }
             SourceState::Connected {
-                source, version, ..
+                source,
+                version,
+                meta,
             } => {
                 let config: &ConnectionConfig = source;
+                let target = crate::console::target_in(
+                    config,
+                    self.active_console().read(cx).database().as_deref(),
+                );
                 if let Some(ssh) = source.ssh_label() {
                     badges.push((format!("SSH {ssh}"), theme.info));
                 }
@@ -1184,15 +1502,19 @@ impl Workspace {
                 }
                 // An unnamed connection's name is its target: say it once.
                 let text = if config.name.trim().is_empty() {
-                    format!("● {} — {version}", config.display_target())
+                    format!("● {target} — {version}")
                 } else {
-                    format!(
-                        "● {} — {} — {version}",
-                        config.display_name(),
-                        config.display_target()
-                    )
+                    format!("● {} — {} — {version}", config.display_name(), target)
                 };
-                (text, theme.success)
+                if meta.is_closed() {
+                    let text = format!(
+                        "● {} — connection lost; reconnecting…",
+                        config.display_name()
+                    );
+                    (text, theme.warning)
+                } else {
+                    (text, theme.success)
+                }
             }
             SourceState::Failed(e) => (format!("Connection failed: {e}"), theme.danger),
         };
@@ -1230,7 +1552,6 @@ const TOOL_ENTRIES: &[(&str, OpenTool)] = &[
         crate::query_builder_view::open_query_builder,
     ),
     ("Server Monitor", Workspace::open_server_monitor),
-    ("AI Assistant", Workspace::open_ai),
     ("Bookmarks", Workspace::open_bookmarks),
     ("Schema Compare", Workspace::open_schema_compare),
     ("Data Compare", Workspace::open_data_compare),
@@ -1336,7 +1657,15 @@ impl Render for Workspace {
                                     .child(self.render_tabs(cx))
                                     .child(div().flex_1().min_h_0().child(content)),
                             ),
-                        ),
+                        )
+                        .when(self.ai_open, |this| {
+                            this.child(
+                                resizable_panel()
+                                    .size(px(360.))
+                                    .size_range(px(280.)..px(720.))
+                                    .child(self.ai.clone()),
+                            )
+                        }),
                 ),
             )
             .child(self.render_status_bar(cx))

@@ -16,8 +16,8 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,7 +31,7 @@ use crate::completion::{CompletionTarget, SqlCompletion};
 use crate::connection_manager::Choice;
 use crate::connections::Source;
 use crate::databases::Databases;
-use crate::edit::{Change, ChangeKind};
+use crate::edit::{Change, ChangeKind, EditTarget};
 use crate::history::QueryHistory;
 use crate::inspections::SqlCodeActions;
 use crate::metadata::dialect_of;
@@ -53,9 +53,16 @@ pub enum TxMode {
 pub enum ConsoleEvent {
     /// The SQL text changed (for autosave).
     TextChanged,
+    /// The console switched to another database.
+    DatabaseChanged,
     /// Run `sql` in a new console named `title`, on `database`.
     OpenQuery {
         title: String,
+        sql: String,
+        database: Option<String>,
+    },
+    /// Put `sql` in a new console on `database`, without running it.
+    OpenInConsole {
         sql: String,
         database: Option<String>,
     },
@@ -83,13 +90,27 @@ struct Planned {
 
 struct Running {
     stop: Arc<AtomicBool>,
+    /// When the user pressed Cancel; after [`FORCE_STOP_AFTER`] the toolbar
+    /// offers Force stop.
+    cancel_requested: Option<Instant>,
     _task: Task<()>,
 }
+
+/// How often an open transaction redraws its age badge and checks that the
+/// server has not closed the session.
+const TX_HEARTBEAT: Duration = Duration::from_secs(5);
+/// How long a cancel may take before the toolbar offers Force stop.
+const FORCE_STOP_AFTER: Duration = Duration::from_secs(3);
 
 pub struct ConsoleTab {
     pub title: SharedString,
     /// `schema.table` this console was opened for from the explorer.
     pub table: Option<String>,
+    /// `ConnectionConfig::identity` of the connection the data view was
+    /// loaded from; a restored data view reloads by itself only there.
+    pub connection: Option<String>,
+    /// A restored data view not loaded yet (it waits for its connection).
+    awaiting_reload: bool,
     editor: Entity<EditorState>,
     results: Entity<ResultsPanel>,
     /// Data source this console talks to (password included, memory only).
@@ -104,11 +125,39 @@ pub struct ConsoleTab {
     cancel: Option<Arc<dyn CancelHandle>>,
     tx_mode: TxMode,
     in_transaction: bool,
+    /// Reload the data view once the running ROLLBACK finishes, so the grid
+    /// stops showing values the database no longer has.
+    reload_after_run: bool,
+    /// Change-log entries of the open transaction: written on COMMIT,
+    /// dropped on ROLLBACK.
+    uncommitted_changes: Vec<HistoryEntry>,
     running: Option<Running>,
+    /// Counting affected rows before a Production confirmation (single flight).
+    counting: bool,
+    /// When the open transaction started (for the toolbar badge and the
+    /// long-transaction warning).
+    tx_since: Option<Instant>,
+    /// The long-transaction warning was shown for the open transaction.
+    tx_warned: bool,
+    /// Redraws the transaction badge while a transaction is open.
+    tx_ticker: Option<Task<()>>,
     /// Debounced re-inspection after an edit.
     inspect_task: Option<Task<()>>,
     /// Last values given for query parameters, by name.
     param_values: HashMap<String, String>,
+    /// Set when the tab shows a table's data instead of an SQL editor.
+    table_view: Option<TableView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// A table opened from the explorer: the grid fills the tab, a toolbar
+/// filters and sorts it, and the SQL behind it is hidden unless asked for.
+struct TableView {
+    schema: String,
+    table: String,
+    condition: Entity<InputState>,
+    order: Entity<InputState>,
+    show_sql: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -172,9 +221,17 @@ impl ConsoleTab {
                     ResultsEvent::Submit {
                         set_ix,
                         table,
+                        target,
                         changes,
                     } => {
-                        this.save_edits(*set_ix, table.clone(), changes.clone(), window, cx);
+                        this.save_edits(
+                            *set_ix,
+                            table.clone(),
+                            target.clone(),
+                            changes.clone(),
+                            window,
+                            cx,
+                        );
                     }
                     ResultsEvent::OpenQuery { title, sql } => {
                         cx.emit(ConsoleEvent::OpenQuery {
@@ -223,6 +280,8 @@ impl ConsoleTab {
         let mut this = Self {
             title: title.into(),
             table: None,
+            connection: None,
+            awaiting_reload: false,
             editor,
             results,
             source: None,
@@ -232,6 +291,7 @@ impl ConsoleTab {
             db_select,
             completion,
             session: None,
+            counting: false,
             cancel: None,
             tx_mode: if prefs.query.manual_transactions {
                 TxMode::Manual
@@ -239,9 +299,15 @@ impl ConsoleTab {
                 TxMode::Auto
             },
             in_transaction: false,
+            reload_after_run: false,
+            uncommitted_changes: Vec::new(),
             running: None,
+            tx_since: None,
+            tx_warned: false,
+            tx_ticker: None,
             inspect_task: None,
             param_values: HashMap::new(),
+            table_view: None,
             _subscriptions: subscriptions,
         };
         this.schedule_inspect(cx);
@@ -249,6 +315,150 @@ impl ConsoleTab {
         // notification: fill the picker now.
         this.sync_database_picker(window, cx);
         this
+    }
+
+    /// Show this tab as the data view of `schema.table`, filtered by
+    /// `condition` and sorted by `order` (as typed in its toolbar).
+    pub fn set_table_view(
+        &mut self,
+        schema: &str,
+        table: &str,
+        condition: &str,
+        order: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input =
+            |placeholder: &str, value: &str, window: &mut Window, cx: &mut Context<Self>| {
+                let value = value.to_owned();
+                let placeholder = placeholder.to_owned();
+                cx.new(|cx| {
+                    let mut state = InputState::new(window, cx).placeholder(placeholder);
+                    state.set_value(value, window, cx);
+                    state
+                })
+            };
+        let condition = input(
+            "WHERE  e.g. total > 100 AND status = 'paid'",
+            condition,
+            window,
+            cx,
+        );
+        let order = input("ORDER BY  e.g. id DESC", order, window, cx);
+        let on_enter = |this: &mut Self,
+                        _: &Entity<InputState>,
+                        e: &InputEvent,
+                        window: &mut Window,
+                        cx: &mut Context<Self>| {
+            if let InputEvent::PressEnter { .. } = e {
+                this.refresh_table(window, cx);
+                cx.emit(ConsoleEvent::TextChanged); // the filter is saved with the tab
+            }
+        };
+        let subscriptions = vec![
+            cx.subscribe_in(&condition, window, on_enter),
+            cx.subscribe_in(&order, window, on_enter),
+        ];
+        self.table = Some(format!("{schema}.{table}"));
+        self.table_view = Some(TableView {
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+            condition,
+            order,
+            show_sql: false,
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+
+    /// Whether the tab is a table's data view.
+    pub fn is_table_view(&self) -> bool {
+        self.table_view.is_some()
+    }
+
+    /// The data view's condition and order, as typed.
+    pub fn table_filters(&self, cx: &App) -> Option<(String, String)> {
+        self.table_view.as_ref().map(|v| {
+            (
+                v.condition.read(cx).value().to_string(),
+                v.order.read(cx).value().to_string(),
+            )
+        })
+    }
+
+    /// The query behind the data view.
+    fn table_sql(&self, cx: &App) -> Option<String> {
+        let v = self.table_view.as_ref()?;
+        Some(tabula_sql::table_view_query(
+            self.dialect(),
+            Some(&v.schema),
+            &v.table,
+            v.condition.read(cx).value().as_ref(),
+            v.order.read(cx).value().as_ref(),
+            Some(settings(cx).query.open_table_limit as usize),
+        ))
+    }
+
+    /// Reload the data view with its current condition and order.
+    pub fn refresh_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = self.table_sql(cx) else {
+            return;
+        };
+        let text = format!("{sql};\n");
+        self.editor
+            .update(cx, |e, cx| e.set_value(text, window, cx));
+        self.stamp_connection(cx);
+        self.awaiting_reload = false;
+        self.run_sql(sql, window, cx);
+    }
+
+    /// Whether a restored data view may reload by itself on the connection
+    /// `identity`: only on the one it was loaded from. A tab saved without
+    /// one (older versions) waits for Refresh rather than guess.
+    /// Whether this data view still has to load its rows (never loaded, or
+    /// restored and waiting for its own connection).
+    pub fn needs_reload(&self, cx: &App) -> bool {
+        self.is_table_view() && (self.awaiting_reload || !self.has_results(cx))
+    }
+
+    pub fn reloads_on(&self, identity: &str) -> bool {
+        self.connection.as_deref() == Some(identity)
+    }
+
+    /// Remember the connection the results come from (saved with the tab).
+    fn stamp_connection(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let identity = Some(source.identity());
+        if self.connection != identity {
+            self.connection = identity;
+            cx.emit(ConsoleEvent::TextChanged);
+        }
+    }
+
+    /// Whether the tab shows rows from a connection other than `identity`
+    /// (a data view, or a console with results).
+    pub fn shows_other_connection(&self, identity: &str, cx: &App) -> bool {
+        !self.reloads_on(identity) && (self.is_table_view() || self.has_results(cx))
+    }
+
+    /// Drop rows that came from another connection, so they cannot be read
+    /// or edited as if they came from this one, and say why.
+    pub fn note_other_connection(&mut self, cx: &mut Context<Self>) {
+        self.results.update(cx, |r, cx| r.clear(cx));
+        let message = if let Some(table) = self.table.clone() {
+            self.awaiting_reload = true;
+            format!(
+                "{table} was opened on another connection, so it was not reloaded here. \
+                 Press Refresh to load it from this connection."
+            )
+        } else {
+            "The results came from another connection and were cleared. \
+             Run the statements again to get them from this connection."
+                .to_owned()
+        };
+        self.results.update(cx, |r, cx| r.info(message, cx));
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -283,6 +493,11 @@ impl ConsoleTab {
             let text = e.value().to_string();
             let cursor = e.selected_range().start.min(text.len());
             let mut snippet = String::new();
+            // End the statement before the cursor, so the two do not run as one.
+            let before = text[..cursor].trim_end();
+            if !before.is_empty() && !before.ends_with(';') && before.len() == cursor {
+                snippet.push(';');
+            }
             if cursor > 0 && !text[..cursor].ends_with('\n') {
                 snippet.push('\n');
             }
@@ -307,6 +522,7 @@ impl ConsoleTab {
         self.session = None;
         self.cancel = None;
         self.in_transaction = false;
+        self.end_transaction(false, cx);
         // Another connection: its databases are not ours.
         let same = match (&self.source, &source) {
             (Some(a), Some(b)) => a.id == b.id && !a.id.is_empty(),
@@ -320,6 +536,15 @@ impl ConsoleTab {
             self.database = None;
         }
         self.source = source;
+        // Production: writes wait for an explicit Commit, so they can be
+        // rolled back.
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|s| s.environment == Environment::Production)
+        {
+            self.tx_mode = TxMode::Manual;
+        }
         let dialect = self.dialect();
         let read_only = self.source.as_ref().is_some_and(|s| s.read_only);
         self.results
@@ -334,7 +559,7 @@ impl ConsoleTab {
     }
 
     /// The database shown to the user (explicit or the default).
-    fn effective_database(&self, cx: &App) -> Option<String> {
+    pub fn effective_database(&self, cx: &App) -> Option<String> {
         self.database
             .clone()
             .or_else(|| self.databases.read(cx).default_name().map(str::to_owned))
@@ -409,6 +634,7 @@ impl ConsoleTab {
             r.info(format!("Using database {name}"), cx)
         });
         cx.emit(ConsoleEvent::TextChanged); // saved with the console
+        cx.emit(ConsoleEvent::DatabaseChanged);
         cx.notify();
     }
 
@@ -440,6 +666,16 @@ impl ConsoleTab {
         let editor = self.editor.read(cx);
         let text = editor.value().to_string();
         let selection = editor.selected_range();
+        // Only worth a question when the selection is the whole intent: a
+        // cut-off UPDATE/DELETE is exactly the accident to stop.
+        let cut = if selection.is_empty() || !settings(cx).query.confirm_dangerous {
+            Vec::new()
+        } else {
+            tabula_sql::partial_selection_warnings(&text, selection.clone(), dialect)
+                .into_iter()
+                .map(|w| format!("• {w}"))
+                .collect()
+        };
         let statements = if selection.is_empty() {
             tabula_sql::statement_at(&text, editor.cursor(), dialect)
                 .into_iter()
@@ -454,7 +690,7 @@ impl ConsoleTab {
                 })
                 .collect()
         };
-        self.run_statements(statements, window, cx);
+        self.run_statements(statements, cut, window, cx);
     }
 
     /// Rename the alias or CTE under the cursor across its statement.
@@ -508,7 +744,7 @@ impl ConsoleTab {
             dialog
                 .title(format!("Rename “{current}”"))
                 .w(px(380.))
-                .child(gpui_kit::component::input::Input::new(&field))
+                .child(gpui_kit::component::input::Input::new(&field).small())
                 .footer(
                     h_flex().w_full().justify_end().child(
                         Button::new("rename-ok")
@@ -561,7 +797,7 @@ impl ConsoleTab {
         self.editor.update(cx, |e, cx| e.dismiss_lsp_overlays(cx));
         let text = self.text(cx);
         let statements = tabula_sql::split(&text, self.dialect());
-        self.run_statements(statements, window, cx);
+        self.run_statements(statements, Vec::new(), window, cx);
     }
 
     /// Format the selected SQL or the entire editor buffer.
@@ -658,6 +894,7 @@ impl ConsoleTab {
     }
 
     pub fn rollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_after_run = self.table_view.is_some();
         self.run_tx_control("ROLLBACK", window, cx);
     }
 
@@ -675,6 +912,27 @@ impl ConsoleTab {
         self.execute_now(plan, false, window, cx);
     }
 
+    /// Record data changes in the change log, now or when the transaction
+    /// they belong to commits.
+    fn log_changes(&mut self, entries: Vec<HistoryEntry>, committed: bool, cx: &mut Context<Self>) {
+        if committed {
+            self.history
+                .update(cx, |h, cx| h.record_changes(entries, cx));
+        } else {
+            self.uncommitted_changes.extend(entries);
+        }
+    }
+
+    /// The transaction ended: keep its changes in the log only if it
+    /// committed.
+    fn end_transaction(&mut self, committed: bool, cx: &mut Context<Self>) {
+        let entries = std::mem::take(&mut self.uncommitted_changes);
+        if committed && !entries.is_empty() {
+            self.history
+                .update(cx, |h, cx| h.record_changes(entries, cx));
+        }
+    }
+
     pub fn set_tx_mode(&mut self, mode: TxMode, cx: &mut Context<Self>) {
         if !self.in_transaction {
             self.tx_mode = mode;
@@ -683,8 +941,23 @@ impl ConsoleTab {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        let Some(running) = &self.running else { return };
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if running.cancel_requested.is_some() {
+            return; // already asked; Force stop is next
+        }
         running.stop.store(true, Ordering::SeqCst);
+        running.cancel_requested = Some(Instant::now());
+        // Redraw once the Force stop button is due.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(FORCE_STOP_AFTER + Duration::from_millis(100))
+                .await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+        cx.notify();
         if let Some(cancel) = self.cancel.clone() {
             cx.background_spawn(async move {
                 if let Err(e) = runtime::run(async move { cancel.cancel().await }).await {
@@ -695,14 +968,138 @@ impl ConsoleTab {
         }
     }
 
+    /// The cancel did not get through (dead network, stuck server): stop
+    /// waiting, drop the session, and end it on the server from a second
+    /// connection so no orphaned query keeps running and holding locks.
+    pub fn force_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.take().is_none() {
+            return;
+        }
+        let had_transaction = self.in_transaction;
+        let cancel = self.cancel.take();
+        self.session = None;
+        self.in_transaction = false;
+        self.end_transaction(false, cx);
+        self.results.update(cx, |r, cx| {
+            r.finish(cx);
+            r.info(
+                if had_transaction {
+                    "Stopped. The session was closed; its open transaction is rolled back."
+                } else {
+                    "Stopped. The session was closed; the next run opens a new one."
+                },
+                cx,
+            )
+        });
+        if let Some(cancel) = cancel {
+            cx.spawn_in(window, async move |_, cx| {
+                let result = runtime::run(async move { cancel.terminate().await }).await;
+                if let Err(e) = result {
+                    tracing::warn!("ending the server session: {e}");
+                    let message = match e {
+                        Error::Unsupported(_) => None,
+                        e => Some(format!(
+                            "Could not end the query on the server ({e}). It may still be \
+                             running: check Server Monitor."
+                        )),
+                    };
+                    if let Some(message) = message {
+                        cx.update(|window, cx| {
+                            window.push_notification(Notification::warning(message), cx)
+                        })
+                        .ok();
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Keep the transaction clock in step with `in_transaction`, and warn
+    /// once when a transaction has been open long enough to hurt (locks
+    /// held, vacuum blocked).
+    fn track_transaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.in_transaction {
+            self.tx_since = None;
+            self.tx_warned = false;
+            self.tx_ticker = None;
+            return;
+        }
+        let since = *self.tx_since.get_or_insert_with(Instant::now);
+        if self.tx_ticker.is_none() {
+            self.tx_ticker = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TX_HEARTBEAT).await;
+                    // Redraw the age badge, and notice at once when the
+                    // server ended the session (idle-in-transaction timeout,
+                    // dropped tunnel) instead of at the next run. Passive:
+                    // nothing is sent, so the server's idle timer still runs.
+                    let alive = this.update_in(cx, |t, window, cx| {
+                        let closed = t.running.is_none()
+                            && t.session.as_ref().is_some_and(|s| s.is_closed());
+                        if !closed {
+                            return cx.notify();
+                        }
+                        let had_transaction = t.in_transaction;
+                        t.session_lost(cx);
+                        if had_transaction {
+                            let target = t
+                                .source
+                                .as_ref()
+                                .map(|s| s.display_name())
+                                .unwrap_or_default();
+                            window.push_notification(
+                                Notification::warning(format!(
+                                    "{target} ({}): the server closed the session, so the \
+                                     open transaction was rolled back and its changes are \
+                                     lost. Run the statements again to redo them.",
+                                    t.title
+                                ))
+                                // Lost work: stay until the user closes it.
+                                .autohide(false),
+                                cx,
+                            );
+                        }
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+            }));
+        }
+        let minutes = settings(cx).query.transaction_warn_minutes;
+        if minutes > 0
+            && !self.tx_warned
+            && self.running.is_none()
+            && since.elapsed() >= Duration::from_secs(u64::from(minutes) * 60)
+        {
+            self.tx_warned = true;
+            let target = self
+                .source
+                .as_ref()
+                .map(|s| s.display_name())
+                .unwrap_or_default();
+            window.push_notification(
+                Notification::warning(format!(
+                    "A transaction on {target} ({}) has been open for {minutes} min. \
+                     It may be holding locks that block other sessions: Commit or Rollback.",
+                    self.title
+                )),
+                cx,
+            );
+        }
+    }
+
     /// Analyze statements, ask for confirmation when needed, then execute.
     fn run_statements(
         &mut self,
         statements: Vec<tabula_sql::Statement>,
+        mut warnings: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.running.is_some() || statements.is_empty() {
+        if self.running.is_some() || self.counting || statements.is_empty() {
             return;
         }
         let dialect = self.dialect();
@@ -717,15 +1114,40 @@ impl ConsoleTab {
         };
         let production = production && confirm_production;
         let mut plan = Vec::with_capacity(statements.len());
-        let mut warnings = Vec::new();
         let mut writes = 0;
+        // A cut-off selection counts as dangerous too.
+        let mut dangerous = !warnings.is_empty();
+        let mut implicit_commit_warned = false;
+        let mut implicit_commits = 0;
         for s in statements {
             let analysis = tabula_sql::analyze(&s.text, dialect);
             if let Some(reason) = analysis.danger.as_ref().filter(|_| confirm_dangerous) {
                 warnings.push(format!("• {reason}:  {}", one_line(&s.text, 70)));
+                dangerous = true;
             }
             if analysis.modifies {
                 writes += 1;
+            }
+            // MySQL commits before and after DDL: Rollback cannot undo it
+            // (nor what the open transaction did before it).
+            if analysis.implicit_commit {
+                implicit_commits += 1;
+                if self.in_transaction && !implicit_commit_warned {
+                    // The worst case: uncommitted writes the user still
+                    // expects to be able to roll back become final.
+                    implicit_commit_warned = true;
+                    dangerous = true;
+                    warnings.push(format!(
+                        "• The open transaction is COMMITTED first: its uncommitted changes \
+                         become final and Rollback can no longer undo them  ({})",
+                        one_line(&s.text, 50)
+                    ));
+                } else if production || self.tx_mode == TxMode::Manual {
+                    warnings.push(format!(
+                        "• MySQL commits this immediately; Rollback cannot undo it:  {}",
+                        one_line(&s.text, 70)
+                    ));
+                }
             }
             plan.push(Planned {
                 sql: s.text,
@@ -735,15 +1157,124 @@ impl ConsoleTab {
                 bind: Vec::new(),
             });
         }
-        if production && writes > 0 && warnings.is_empty() {
+        if production && writes > 0 {
             warnings.push(format!(
                 "• {writes} statement(s) will modify a PRODUCTION database."
             ));
+            if implicit_commits > 0 {
+                warnings
+                    .push("• MySQL commits DDL at once: Rollback will not undo this run.".into());
+            } else if self.tx_mode == TxMode::Manual {
+                warnings.push(
+                    "• They run in a transaction: check the result, then Commit to keep \
+                     or Rollback to undo."
+                        .into(),
+                );
+            } else {
+                warnings.push(
+                    "• Tx: Auto commits each statement at once; switch to Tx: Manual to \
+                     be able to roll back."
+                        .into(),
+                );
+            }
         }
         if warnings.is_empty() {
             return self.execute(plan, window, cx);
         }
+        // On Production, say how many rows each UPDATE / DELETE will change
+        // before asking: "Run?" means little without the number.
+        if production && writes > 0 {
+            let counts: Vec<(String, String)> = plan
+                .iter()
+                .filter(|p| param_names(std::slice::from_ref(*p), dialect).is_empty())
+                .filter_map(|p| {
+                    let sql = tabula_sql::write_target(&p.sql, dialect)?.count_sql()?;
+                    Some((sql, one_line(&p.sql, 70)))
+                })
+                .collect();
+            if !counts.is_empty() {
+                return self
+                    .count_then_confirm(plan, warnings, counts, production, dangerous, window, cx);
+            }
+        }
+        self.confirm_and_execute(plan, warnings, production, dangerous, window, cx);
+    }
 
+    /// Count the rows the writes will touch, add the numbers to the
+    /// warnings, then confirm. A failed or slow count does not block: the
+    /// dialog says the number is unknown.
+    #[allow(clippy::too_many_arguments)]
+    fn count_then_confirm(
+        &mut self,
+        plan: Vec<Planned>,
+        mut warnings: Vec<String>,
+        counts: Vec<(String, String)>,
+        production: bool,
+        dangerous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.source.clone() else {
+            return self.confirm_and_execute(plan, warnings, production, dangerous, window, cx);
+        };
+        if self.counting {
+            return;
+        }
+        self.counting = true;
+        self.results.update(cx, |r, cx| {
+            r.info("Counting the rows that will change…", cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let lines = match ensure_session(&this, &source, cx).await {
+                Ok(session) => count_rows(session, counts).await,
+                Err(e) => {
+                    tracing::warn!("counting rows before a write: {e}");
+                    vec!["• Rows to change: unknown (could not connect to count them).".into()]
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.counting = false;
+                // Numbers first: they are what the user is deciding on.
+                warnings.splice(0..0, lines);
+                this.confirm_and_execute(plan, warnings, production, dangerous, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn confirm_and_execute(
+        &mut self,
+        plan: Vec<Planned>,
+        warnings: Vec<String>,
+        production: bool,
+        dangerous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Production and destructive: an Enter out of habit must not be
+        // enough, so the connection name has to be typed.
+        if production && dangerous {
+            let name = self
+                .source
+                .as_ref()
+                .map(|s| s.display_name())
+                .unwrap_or_default();
+            let this = cx.entity().downgrade();
+            let spec = crate::confirm::TypedConfirm {
+                title: "Destructive statement on PRODUCTION".into(),
+                message: warnings.join("\n"),
+                sql: None,
+                expected: name,
+                ok_label: "Run".into(),
+            };
+            crate::confirm::confirm_typed(window, cx, spec, move |window, cx| {
+                let plan = plan.clone();
+                this.update(cx, |console, cx| console.execute(plan, window, cx))
+                    .ok();
+            });
+            return;
+        }
         let this = cx.entity().downgrade();
         let title = if production {
             "Run on PRODUCTION?"
@@ -775,6 +1306,7 @@ impl ConsoleTab {
         if self.running.is_some() || plan.is_empty() {
             return;
         }
+        self.stamp_connection(cx);
         let names = param_names(&plan, self.dialect());
         if !names.is_empty() {
             return self.ask_params(plan, names, window, cx);
@@ -918,17 +1450,28 @@ impl ConsoleTab {
             async move |this, cx| {
                 let outcome = run_plan(this.clone(), source, plan, stop, cx).await;
                 this.update_in(cx, |this, window, cx| {
+                    let reload = std::mem::take(&mut this.reload_after_run) && outcome.is_ok();
                     if let Err((error, offset_in_text)) = outcome {
                         this.report_error(&error, offset_in_text, &text_snapshot, window, cx);
+                        if matches!(error, Error::Connect(_)) {
+                            this.session_lost(cx);
+                        }
                     }
                     this.results.update(cx, |r, cx| r.finish(cx));
                     this.running = None;
+                    if reload {
+                        this.refresh_table(window, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
             }
         });
-        self.running = Some(Running { stop, _task: task });
+        self.running = Some(Running {
+            stop,
+            cancel_requested: None,
+            _task: task,
+        });
         cx.notify();
     }
 
@@ -938,6 +1481,7 @@ impl ConsoleTab {
         &mut self,
         set_ix: usize,
         table: String,
+        target: EditTarget,
         changes: Vec<Change>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -970,6 +1514,7 @@ impl ConsoleTab {
                 let this = this.clone();
                 let results = results.clone();
                 let table = table.clone();
+                let target = target.clone();
                 let changes = changes.clone();
                 alert
                     .ok_variant(ButtonVariant::Danger)
@@ -982,9 +1527,10 @@ impl ConsoleTab {
                     .show_cancel(true)
                     .ok_text("Save")
                     .on_ok(move |_, window, cx| {
-                        let (table, changes) = (table.clone(), changes.clone());
+                        let (table, target, changes) =
+                            (table.clone(), target.clone(), changes.clone());
                         this.update(cx, |c, cx| {
-                            c.save_edits_now(set_ix, table, changes, window, cx)
+                            c.save_edits_now(set_ix, table, target, changes, window, cx)
                         })
                         .ok();
                         true
@@ -996,13 +1542,14 @@ impl ConsoleTab {
             });
             return;
         }
-        self.save_edits_now(set_ix, table, changes, window, cx);
+        self.save_edits_now(set_ix, table, target, changes, window, cx);
     }
 
     fn save_edits_now(
         &mut self,
         set_ix: usize,
         table: String,
+        target: EditTarget,
         changes: Vec<Change>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1014,7 +1561,7 @@ impl ConsoleTab {
         let stop = Arc::new(AtomicBool::new(false));
         let count = changes.len();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let outcome = run_edits(this.clone(), source, changes, cx).await;
+            let outcome = run_edits(this.clone(), source, target, changes, cx).await;
             this.update_in(cx, |this, window, cx| {
                 this.running = None;
                 match outcome {
@@ -1040,11 +1587,37 @@ impl ConsoleTab {
             })
             .ok();
         });
-        self.running = Some(Running { stop, _task: task });
+        self.running = Some(Running {
+            stop,
+            cancel_requested: None,
+            _task: task,
+        });
         cx.notify();
     }
 
     /// Show an error in the log and move the cursor to where it happened.
+    /// The session died (network, tunnel, server timeout): forget it so the
+    /// next run reconnects, and say what happened to an open transaction.
+    fn session_lost(&mut self, cx: &mut Context<Self>) {
+        let had_transaction = self.in_transaction;
+        self.session = None;
+        self.cancel = None;
+        self.in_transaction = false;
+        self.end_transaction(false, cx);
+        self.results.update(cx, |r, cx| {
+            r.info(
+                if had_transaction {
+                    "The connection was lost; the open transaction was rolled back by the \
+                     server. The next run reconnects."
+                } else {
+                    "The connection was lost; the next run reconnects."
+                },
+                cx,
+            )
+        });
+        cx.notify();
+    }
+
     fn report_error(
         &mut self,
         error: &Error,
@@ -1065,6 +1638,54 @@ impl ConsoleTab {
         self.results.update(cx, |r, cx| r.fail(error, location, cx));
     }
 
+    /// A colored strip naming the environment, on every console of a
+    /// Staging or Production connection, so it is right where Run is.
+    fn render_environment(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let source = self.source.as_ref()?;
+        if !matches!(
+            source.environment,
+            Environment::Production | Environment::Staging
+        ) {
+            return None;
+        }
+        let color = crate::connections::environment_color(source.environment, cx)?;
+        let database = self
+            .database
+            .clone()
+            .or_else(|| self.databases.read(cx).default_name().map(str::to_owned));
+        let mut text = format!(
+            "{} · {}",
+            source.environment.to_string().to_uppercase(),
+            source.display_name()
+        );
+        if let Some(db) = database {
+            text.push_str(&format!(" / {db}"));
+        }
+        if source.read_only {
+            text.push_str(" · read-only");
+        } else {
+            text.push_str(match self.tx_mode {
+                TxMode::Manual => " · writes wait for Commit",
+                TxMode::Auto => " · auto-commit: writes are final at once",
+            });
+        }
+        Some(
+            div()
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .bg(color)
+                .text_color(cx.theme().background)
+                .text_xs()
+                .font_semibold()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.source.is_some();
         let running = self.running.is_some();
@@ -1072,13 +1693,65 @@ impl ConsoleTab {
         let switchable = connected && self.databases.read(cx).switchable();
         let locked = self.in_transaction || running;
 
+        let view = self.table_view.as_ref();
+        let show_sql = view.is_some_and(|v| v.show_sql);
         h_flex()
             .gap_1()
+            // Wrap instead of pushing Commit / Rollback off a narrow window.
+            .flex_wrap()
             .px_2()
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(switchable, |this| {
+            .when_some(view, |this, v| {
+                // Data view: the table keeps its database; filter and sort.
+                let database = self
+                    .database
+                    .clone()
+                    .or_else(|| self.databases.read(cx).default_name().map(str::to_owned));
+                this.when_some(database.filter(|_| switchable), |this, db| {
+                    this.child(
+                        div()
+                            .mr_1()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{db} ·")),
+                    )
+                })
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .mr_1()
+                        .child(format!("{}.{}", v.schema, v.table)),
+                )
+                .child(
+                    Button::new("refresh-table")
+                        .small()
+                        .primary()
+                        .icon(IconName::RefreshCw)
+                        .label("Refresh")
+                        .tooltip("Reload with the condition and order (Enter in either box)")
+                        .disabled(!connected || running)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.refresh_table(window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .child(Input::new(&v.condition).small().cleanable(true)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .max_w(px(220.))
+                        .child(Input::new(&v.order).small().cleanable(true)),
+                )
+            })
+            .when(view.is_none() && switchable, |this| {
                 this.child(
                     div().w(px(180.)).mr_1().child(
                         Select::new(&self.db_select)
@@ -1089,42 +1762,72 @@ impl ConsoleTab {
                     ),
                 )
             })
-            .child(
-                Button::new("run")
-                    .small()
-                    .primary()
-                    .icon(IconName::Play)
-                    .label("Run")
-                    .tooltip(concat!(
-                        "Run statement at cursor or selection (",
-                        crate::primary_label!("Enter"),
-                        ")"
-                    ))
-                    .disabled(!connected || running)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_statement(window, cx))),
-            )
-            .child(
-                Button::new("run-script")
-                    .small()
-                    .icon(IconName::ListVideo)
-                    .label("Run script")
-                    .tooltip(concat!(
-                        "Run every statement (",
-                        crate::primary_label!("Shift+Enter"),
-                        ")"
-                    ))
-                    .disabled(!connected || running)
-                    .on_click(cx.listener(|this, _, window, cx| this.run_script(window, cx))),
-            )
-            .child(
-                Button::new("cancel")
-                    .small()
-                    .icon(IconName::Square)
-                    .label("Cancel")
-                    .tooltip(concat!("Cancel (", crate::primary_label!("."), ")"))
-                    .disabled(!running)
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-            )
+            .when(view.is_none(), |this| {
+                this.child(
+                    Button::new("run")
+                        .small()
+                        .primary()
+                        .icon(IconName::Play)
+                        .label("Run")
+                        .tooltip(concat!(
+                            "Run statement at cursor or selection (",
+                            crate::primary_label!("Enter"),
+                            ")"
+                        ))
+                        .disabled(!connected || running)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run_statement(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("run-script")
+                        .small()
+                        .icon(IconName::ListVideo)
+                        .label("Run script")
+                        .tooltip(concat!(
+                            "Run every statement (",
+                            crate::primary_label!("Shift+Enter"),
+                            ")"
+                        ))
+                        .disabled(!connected || running)
+                        .on_click(cx.listener(|this, _, window, cx| this.run_script(window, cx))),
+                )
+            })
+            .map(|this| {
+                let cancelling = self.running.as_ref().and_then(|r| r.cancel_requested);
+                match cancelling {
+                    Some(at) if at.elapsed() >= FORCE_STOP_AFTER => this.child(
+                        Button::new("force-stop")
+                            .small()
+                            .danger()
+                            .icon(IconName::Square)
+                            .label("Force stop")
+                            .tooltip(
+                                "The cancel did not get through: close this session and end \
+                                 it on the server (an open transaction is rolled back)",
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.force_stop(window, cx)),
+                            ),
+                    ),
+                    Some(_) => this.child(
+                        Button::new("cancel")
+                            .small()
+                            .icon(IconName::Square)
+                            .label("Cancelling…")
+                            .disabled(true),
+                    ),
+                    None => this.child(
+                        Button::new("cancel")
+                            .small()
+                            .icon(IconName::Square)
+                            .label("Cancel")
+                            .tooltip(concat!("Cancel (", crate::primary_label!("."), ")"))
+                            .disabled(!running)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                    ),
+                }
+            })
             .child(div().w_px().h_4().mx_2().bg(cx.theme().border))
             .child(
                 Button::new("tx-mode")
@@ -1142,59 +1845,187 @@ impl ConsoleTab {
                         this.set_tx_mode(mode, cx);
                     })),
             )
-            .child(
-                Button::new("commit")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Check)
-                    .label("Commit")
-                    .disabled(!self.in_transaction || running)
-                    .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
-            )
-            .child(
-                Button::new("rollback")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Undo2)
-                    .label("Rollback")
-                    .disabled(!self.in_transaction || running)
-                    .on_click(cx.listener(|this, _, window, cx| this.rollback(window, cx))),
-            )
+            // A data view in auto-commit has nothing to commit: keep room for
+            // the condition boxes.
+            .when(view.is_none() || manual || self.in_transaction, |this| {
+                this.child(
+                    Button::new("commit")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Check)
+                        .label("Commit")
+                        .disabled(!self.in_transaction || running)
+                        .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx))),
+                )
+                .child(
+                    Button::new("rollback")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Undo2)
+                        .label("Rollback")
+                        .disabled(!self.in_transaction || running)
+                        .on_click(cx.listener(|this, _, window, cx| this.rollback(window, cx))),
+                )
+            })
+            .when(view.is_some(), |this| {
+                this.child(div().w_px().h_4().mx_2().bg(cx.theme().border))
+                    .child(
+                        Button::new("show-sql")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Code)
+                            .label("SQL")
+                            .selected(show_sql)
+                            .tooltip("Show the query behind this view")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(v) = this.table_view.as_mut() {
+                                    v.show_sql = !v.show_sql;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("open-in-console")
+                            .small()
+                            .ghost()
+                            .icon(IconName::SquareTerminal)
+                            .label("To console")
+                            .tooltip("Write your own query from this view in a new console")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(sql) = this.table_sql(cx) {
+                                    cx.emit(ConsoleEvent::OpenInConsole {
+                                        sql,
+                                        database: this.database.clone(),
+                                    });
+                                }
+                            })),
+                    )
+            })
             .when(self.in_transaction, |this| {
+                let age = self.tx_since.map(|t| t.elapsed()).unwrap_or_default();
+                let minutes = settings(cx).query.transaction_warn_minutes;
+                let long = minutes > 0 && age >= Duration::from_secs(u64::from(minutes) * 60);
+                let color = if long {
+                    cx.theme().danger
+                } else {
+                    cx.theme().warning
+                };
                 this.child(
                     div()
+                        .id("tx-open")
                         .ml_2()
                         .px_1p5()
                         .rounded_sm()
                         .border_1()
-                        .border_color(cx.theme().warning)
+                        .border_color(color)
                         .text_xs()
                         .font_semibold()
-                        .text_color(cx.theme().warning)
-                        .child("TRANSACTION OPEN"),
+                        .text_color(color)
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("TRANSACTION OPEN · {}", format_age(age)))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(
+                                "Uncommitted changes are invisible to others, and the rows \
+                                 they touched stay locked until you Commit or Rollback.",
+                            )
+                            .build(window, cx)
+                        }),
                 )
             })
     }
 }
 
 impl Render for ConsoleTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().size_full().child(self.render_header(cx)).child(
-            div().flex_1().min_h_0().child(
-                v_resizable(("console", cx.entity_id()))
-                    .child(
-                        resizable_panel()
-                            .size(px(300.))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_transaction(window, cx);
+        if let Some(view) = &self.table_view {
+            // Data view: the grid takes the whole tab; the SQL is optional.
+            let show_sql = view.show_sql;
+            return v_flex()
+                .size_full()
+                .children(self.render_environment(cx))
+                .child(self.render_header(cx))
+                .when(show_sql, |this| {
+                    this.child(
+                        div()
+                            .h(px(96.))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
                             .child(Editor::new(&self.editor).bordered(false).h_full()),
                     )
-                    .child(resizable_panel().size(px(300.)).child(self.results.clone())),
-            ),
-        )
+                })
+                .child(div().flex_1().min_h_0().child(self.results.clone()))
+                .into_any_element();
+        }
+        v_flex()
+            .size_full()
+            .children(self.render_environment(cx))
+            .child(self.render_header(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_resizable(("console", cx.entity_id()))
+                        .child(
+                            resizable_panel()
+                                .size(px(300.))
+                                .child(Editor::new(&self.editor).bordered(false).h_full()),
+                        )
+                        .child(resizable_panel().size(px(300.)).child(self.results.clone())),
+                ),
+            )
+            .into_any_element()
     }
 }
 
 /// Execute `plan` statement by statement. On failure, returns the error and
 /// where in the editor text it happened (if known).
+/// How long a pre-write row count may take before the dialog opens without it.
+const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run each `SELECT count(*)` and describe the result, one line per write.
+async fn count_rows(session: Arc<dyn Connection>, counts: Vec<(String, String)>) -> Vec<String> {
+    let mut lines = Vec::with_capacity(counts.len());
+    for (sql, label) in counts {
+        let conn = session.clone();
+        let read = runtime::run(async move {
+            match tokio::time::timeout(COUNT_TIMEOUT, crate::edit::collect_columns(&*conn, &sql))
+                .await
+            {
+                Ok(r) => r.map(Some),
+                Err(_) => {
+                    // Stop the count on the server so the session is free.
+                    conn.cancel_handle().cancel().await.ok();
+                    Ok(None)
+                }
+            }
+        })
+        .await;
+        let n = match read {
+            Ok(Some((_, rows))) => rows
+                .first()
+                .and_then(|r| r.first())
+                .map(|v| v.display().into_owned()),
+            Ok(None) => {
+                lines.push(format!(
+                    "• Rows to change: unknown (counting took over {}s):  {label}",
+                    COUNT_TIMEOUT.as_secs()
+                ));
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("counting rows before a write: {e}");
+                None
+            }
+        };
+        lines.push(match n {
+            Some(n) => format!("• Will change {n} row(s):  {label}"),
+            None => format!("• Rows to change: unknown (the count failed):  {label}"),
+        });
+    }
+    lines
+}
+
 async fn run_plan(
     this: WeakEntity<ConsoleTab>,
     source: Arc<Source>,
@@ -1205,33 +2036,9 @@ async fn run_plan(
     let fail_at = |offset: Option<usize>| move |e: Error| (e, offset);
 
     // Open the session on first use.
-    let existing = this
-        .update(cx, |t, _| t.session.clone())
-        .map_err(|_| (Error::Cancelled, None))?;
-    let session = match existing {
-        Some(s) => s,
-        None => {
-            this.update(cx, |t, cx| {
-                t.results.update(cx, |r, cx| {
-                    r.info(format!("Connecting to {}…", source.display_target()), cx)
-                })
-            })
-            .ok();
-            let database = this.update(cx, |t, _| t.database.clone()).ok().flatten();
-            let (conn, version) = source
-                .open_database(database)
-                .await
-                .map_err(fail_at(None))?;
-            this.update(cx, |t, cx| {
-                t.cancel = Some(conn.cancel_handle());
-                t.session = Some(conn.clone());
-                t.results
-                    .update(cx, |r, cx| r.info(format!("New session: {version}"), cx));
-            })
-            .ok();
-            conn
-        }
-    };
+    let session = ensure_session(&this, &source, cx)
+        .await
+        .map_err(fail_at(None))?;
 
     let (plan, cleanup): (Vec<_>, Vec<_>) = plan.into_iter().partition(|p| !p.cleanup);
     let result: Result<(), (Error, Option<usize>)> = async {
@@ -1257,7 +2064,44 @@ async fn run_plan(
             }
 
             let started = Instant::now();
+            let capture = if planned.kind == StatementKind::Dml {
+                Some(capture_before(&this, &session, &planned, cx).await)
+            } else {
+                None
+            };
             let outcome = execute_bound(&this, &session, &planned.sql, &planned.bind, cx).await;
+            if let (Some(capture), Ok(done)) = (capture, &outcome) {
+                let rows = done.as_ref().and_then(|(rows, _)| *rows);
+                let entry =
+                    capture_after(&this, &session, &source, &planned.sql, capture, rows, cx).await;
+                this.update(cx, |t, cx| {
+                    let committed = !t.in_transaction;
+                    t.log_changes(vec![entry], committed, cx);
+                })
+                .ok();
+            }
+            // MySQL commits the open transaction before DDL (and LOCK
+            // TABLES, OPTIMIZE...): the badge and Commit/Rollback must not
+            // suggest it can still be rolled back.
+            if tabula_sql::analyze(&planned.sql, Dialect::MySql).implicit_commit
+                && committed_implicitly(&outcome)
+            {
+                this.update(cx, |t, cx| {
+                    if t.in_transaction && t.dialect() == Dialect::MySql {
+                        t.in_transaction = false;
+                        t.end_transaction(true, cx);
+                        t.results.update(cx, |r, cx| {
+                            r.info(
+                                "MySQL committed the open transaction before this statement: \
+                                 its changes are final.",
+                                cx,
+                            )
+                        });
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
             let entry = HistoryEntry {
                 at: HistoryEntry::now_ms(),
                 connection_id: source.id.clone(),
@@ -1275,6 +2119,7 @@ async fn run_plan(
                     _ => None,
                 },
                 error: outcome.as_ref().err().map(|e| e.to_string()),
+                change: None,
             };
             this.update(cx, |t, cx| {
                 if settings(cx).history.enabled {
@@ -1292,11 +2137,23 @@ async fn run_plan(
                 (e, planned.offset.map(|o| o + position.unwrap_or(0)))
             })?;
 
+            if planned.kind == StatementKind::Ddl {
+                // New or dropped objects must reach completion and inspections.
+                this.update(cx, |t, cx| {
+                    let metadata = t.completion.borrow().metadata.clone();
+                    metadata.update(cx, |m, cx| m.refresh(cx));
+                })
+                .ok();
+            }
+
             if let StatementKind::Transaction(tx) = planned.kind {
                 this.update(cx, |t, cx| {
                     match tx {
                         TxControl::Begin => t.in_transaction = true,
-                        TxControl::Commit | TxControl::Rollback => t.in_transaction = false,
+                        TxControl::Commit | TxControl::Rollback => {
+                            t.in_transaction = false;
+                            t.end_transaction(tx == TxControl::Commit, cx);
+                        }
                         TxControl::Savepoint => {}
                     }
                     cx.notify();
@@ -1316,7 +2173,10 @@ async fn run_plan(
             this.update(cx, |t, cx| {
                 match tx {
                     TxControl::Begin => t.in_transaction = true,
-                    TxControl::Commit | TxControl::Rollback => t.in_transaction = false,
+                    TxControl::Commit | TxControl::Rollback => {
+                        t.in_transaction = false;
+                        t.end_transaction(tx == TxControl::Commit, cx);
+                    }
                     TxControl::Savepoint => {}
                 }
                 cx.notify();
@@ -1363,9 +2223,40 @@ async fn execute_bound(
         }
     })
     .await?;
+    let started = Instant::now();
+    let limit = this
+        .update(cx, |_, cx| settings(cx).query.max_result_rows as usize)
+        .map_err(|_| Error::Cancelled)?;
+    let mut kept = 0usize;
+    // Past the row limit: rows are read and dropped, never stored.
+    let mut over_limit = false;
+    let mut skipped = 0u64;
     let mut done = None;
     while let Some(event) = stream.next().await {
-        let event = event?;
+        let event = match event {
+            // The cancel we sent at the limit ended the statement.
+            Err(Error::Cancelled) if over_limit => break,
+            other => other?,
+        };
+        let event = match event {
+            QueryEvent::Rows(_) if over_limit => {
+                if let QueryEvent::Rows(rows) = &event {
+                    skipped += rows.len() as u64;
+                }
+                continue;
+            }
+            QueryEvent::Rows(mut rows) if limit > 0 && kept + rows.len() > limit => {
+                skipped += (kept + rows.len() - limit) as u64;
+                rows.truncate(limit - kept);
+                over_limit = true;
+                stop_at_limit(this, limit, cx).await;
+                QueryEvent::Rows(rows)
+            }
+            other => other,
+        };
+        if let QueryEvent::Rows(rows) = &event {
+            kept += rows.len();
+        }
         if let QueryEvent::Done {
             rows_affected,
             elapsed,
@@ -1378,7 +2269,67 @@ async fn execute_bound(
         })
         .map_err(|_| Error::Cancelled)?;
     }
+    if over_limit {
+        let done_at = done.map(|(_, e)| e).unwrap_or_else(|| started.elapsed());
+        if done.is_none() {
+            // Cancelled at the limit: close the result like a normal end.
+            this.update_in(cx, |t, window, cx| {
+                t.results.update(cx, |r, cx| {
+                    r.apply(
+                        QueryEvent::Done {
+                            rows_affected: Some(kept as u64),
+                            elapsed: done_at,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .map_err(|_| Error::Cancelled)?;
+            done = Some((Some(kept as u64), done_at));
+        }
+        let more = if skipped > 0 && done.is_some_and(|(r, _)| r != Some(kept as u64)) {
+            format!("{skipped}+ more were skipped")
+        } else {
+            "the rest were not fetched".to_owned()
+        };
+        this.update(cx, |t, cx| {
+            t.results.update(cx, |r, cx| {
+                r.info(
+                    format!(
+                        "Showing the first {limit} rows; {more} to protect memory. Add a \
+                         LIMIT or a WHERE, page on the server, or use Export to get every \
+                         row (Settings › Max rows in a result)."
+                    ),
+                    cx,
+                )
+            })
+        })
+        .ok();
+    }
     Ok(done)
+}
+
+/// A result reached the row limit. Outside a transaction, cancel the
+/// statement so the server stops sending rows. Inside a PostgreSQL
+/// transaction a cancel would abort the whole transaction, so the remaining
+/// rows are read and dropped instead (memory stays flat; Cancel still works).
+async fn stop_at_limit(this: &WeakEntity<ConsoleTab>, limit: usize, cx: &mut AsyncWindowContext) {
+    let cancel = this
+        .update(cx, |t, _| {
+            let poisons_tx = t.in_transaction && t.dialect() == Dialect::Postgres;
+            (!poisons_tx).then(|| t.cancel.clone()).flatten()
+        })
+        .ok()
+        .flatten();
+    tracing::info!("result reached the {limit}-row limit");
+    // Awaited, so the cancel reaches the server before the next statement of
+    // a script can start (a late cancel would hit that one instead).
+    if let Some(cancel) = cancel
+        && let Err(e) = runtime::run(async move { cancel.cancel().await }).await
+    {
+        tracing::warn!("cancel at the row limit: {e}");
+    }
 }
 
 /// Distinct parameter names of the statements still to bind, in order.
@@ -1430,6 +2381,16 @@ fn param_value(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 
+/// `45s`, `3m 12s`, `1h 05m`.
+fn format_age(age: Duration) -> String {
+    let secs = age.as_secs();
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ => format!("{}h {:02}m", secs / 3600, secs / 60 % 60),
+    }
+}
+
 fn one_line(sql: &str, max: usize) -> String {
     let s = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() > max {
@@ -1452,6 +2413,12 @@ async fn ensure_session(
         return Ok(session);
     }
     let database = this.update(cx, |t, _| t.database.clone()).ok().flatten();
+    let target = target_in(source, database.as_deref());
+    this.update(cx, |t, cx| {
+        t.results
+            .update(cx, |r, cx| r.info(format!("Connecting to {target}…"), cx))
+    })
+    .ok();
     let (conn, version) = source.open_database(database).await?;
     this.update(cx, |t, cx| {
         t.cancel = Some(conn.cancel_handle());
@@ -1461,6 +2428,201 @@ async fn ensure_session(
     })
     .ok();
     Ok(conn)
+}
+
+fn source_label(source: &Source, database: Option<&str>) -> String {
+    match database {
+        Some(db) => format!("{} / {db}", source.display_name()),
+        None => source.display_name(),
+    }
+}
+
+/// Rows the change log keeps per statement; a statement changing more is
+/// logged without its old values.
+const CAPTURE_LIMIT: usize = 1000;
+
+/// What was read before a console INSERT / UPDATE / DELETE ran.
+struct Capture {
+    write: Option<tabula_sql::WriteTarget>,
+    target: Option<EditTarget>,
+    before: Vec<Row>,
+    columns: Vec<String>,
+    note: Option<String>,
+}
+
+/// Read the rows an UPDATE or DELETE is about to change, and find the
+/// table's primary key, so the change log can show the old values and undo
+/// them.
+async fn capture_before(
+    this: &WeakEntity<ConsoleTab>,
+    session: &Arc<dyn Connection>,
+    planned: &Planned,
+    cx: &mut AsyncWindowContext,
+) -> Capture {
+    let mut capture = Capture {
+        write: None,
+        target: None,
+        before: Vec::new(),
+        columns: Vec::new(),
+        note: None,
+    };
+    let Ok((dialect, (catalog, schema))) = this.update(cx, |t, cx| {
+        (t.dialect(), t.results.read(cx).catalog_info(cx))
+    }) else {
+        return capture;
+    };
+    let Some(write) = tabula_sql::write_target(&planned.sql, dialect) else {
+        capture.note = Some(
+            "Rows not captured: only single-table INSERT, UPDATE and DELETE statements \
+             without joins or aliases are."
+                .into(),
+        );
+        return capture;
+    };
+    let select = write.select_sql();
+    capture.write = Some(write);
+    let Some(select) = select else {
+        capture.note = Some("Inserted rows are not captured; undo by deleting them.".into());
+        return capture;
+    };
+    if !planned.bind.is_empty() {
+        capture.note = Some("Rows not captured: the statement uses parameters.".into());
+        return capture;
+    }
+    let limited = format!("{select} LIMIT {}", CAPTURE_LIMIT + 1);
+    let read = {
+        let conn = session.clone();
+        runtime::run(async move { crate::edit::collect_columns(&*conn, &limited).await }).await
+    };
+    let (columns, rows) = match read {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("change log: reading rows before a write: {e}");
+            capture.note = Some("Old values not captured: reading the rows first failed.".into());
+            return capture;
+        }
+    };
+    if rows.len() > CAPTURE_LIMIT {
+        capture.note = Some(format!(
+            "More than {CAPTURE_LIMIT} rows changed; their old values were not kept."
+        ));
+        return capture;
+    }
+    match crate::edit::resolve_target(&select, dialect, &columns, &catalog, schema.as_deref()) {
+        Ok(target) => capture.target = Some(target),
+        Err(crate::edit::Resolve::ReadOnly(reason)) => {
+            capture.note = Some(format!("No undo SQL: {reason}."));
+        }
+        Err(_) => {
+            capture.note = Some("No undo SQL: the table's metadata was not loaded yet.".into());
+        }
+    }
+    capture.before = rows;
+    capture.columns = columns;
+    capture
+}
+
+/// After a console write succeeded: read the rows as they are now and build
+/// the change-log entry.
+async fn capture_after(
+    this: &WeakEntity<ConsoleTab>,
+    session: &Arc<dyn Connection>,
+    source: &Source,
+    sql: &str,
+    capture: Capture,
+    affected: Option<u64>,
+    cx: &mut AsyncWindowContext,
+) -> HistoryEntry {
+    let database = this.update(cx, |t, _| t.database.clone()).ok().flatten();
+    let kind = capture.write.as_ref().map(|w| w.kind);
+    let mut note = capture.note;
+    let mut record = match &capture.target {
+        Some(target) => {
+            let mut pairs: Vec<(Option<Row>, Option<Row>)> = capture
+                .before
+                .iter()
+                .map(|b| (Some(b.clone()), None))
+                .collect();
+            if kind == Some(tabula_sql::WriteKind::Update) && !pairs.is_empty() {
+                let filter = capture
+                    .before
+                    .iter()
+                    .map(|b| format!("({})", target.key_filter(b)))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let table = &capture.write.as_ref().expect("update").table;
+                let select = format!("SELECT * FROM {table} WHERE {filter}");
+                let read = {
+                    let conn = session.clone();
+                    runtime::run(async move { crate::edit::collect_columns(&*conn, &select).await })
+                        .await
+                };
+                match read {
+                    Ok((_, after)) => {
+                        let key =
+                            |r: &Row| target.key.iter().map(|&k| r[k].clone()).collect::<Vec<_>>();
+                        for pair in &mut pairs {
+                            let k = key(pair.0.as_ref().expect("before"));
+                            pair.1 = after.iter().find(|a| key(a) == k).cloned();
+                        }
+                        if pairs.iter().any(|p| p.1.is_none()) {
+                            note = Some(
+                                "No undo SQL: some rows were not found by their key after \
+                                 the update (was the primary key changed?)."
+                                    .into(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("change log: reading rows after an update: {e}");
+                        note =
+                            Some("No undo SQL: reading the rows after the update failed.".into());
+                    }
+                }
+            }
+            let mut record = target.change_record(database.clone(), &pairs);
+            if note.is_some() {
+                record.undo = None;
+            }
+            record
+        }
+        None => tabula_config::ChangeRecord {
+            database: database.clone(),
+            table: capture
+                .write
+                .as_ref()
+                .map(|w| w.table.clone())
+                .unwrap_or_else(|| "(unknown table)".into()),
+            columns: capture.columns.clone(),
+            rows: capture
+                .before
+                .iter()
+                .map(|r| tabula_config::RowChange {
+                    before: Some(
+                        r.iter()
+                            .map(|v| (!matches!(v, Value::Null)).then(|| crate::edit::edit_text(v)))
+                            .collect(),
+                    ),
+                    after: None,
+                })
+                .collect(),
+            undo: None,
+            note: None,
+        },
+    };
+    if record.note.is_none() {
+        record.note = note;
+    }
+    HistoryEntry {
+        at: HistoryEntry::now_ms(),
+        connection_id: source.id.clone(),
+        source: source_label(source, database.as_deref()),
+        sql: sql.to_owned(),
+        elapsed_ms: 0,
+        rows: affected,
+        error: None,
+        change: Some(record),
+    }
 }
 
 /// Run a statement on the Tokio runtime and collect its rows.
@@ -1477,9 +2639,11 @@ async fn collect(
 async fn run_edits(
     this: WeakEntity<ConsoleTab>,
     source: Arc<Source>,
+    target: EditTarget,
     changes: Vec<Change>,
     cx: &mut AsyncWindowContext,
 ) -> Result<Vec<(ChangeKind, Option<Row>)>, Error> {
+    let save_started = Instant::now();
     let session = ensure_session(&this, &source, cx).await?;
     let (manual, in_tx) = this
         .update(cx, |t, _| (t.tx_mode == TxMode::Manual, t.in_transaction))
@@ -1520,6 +2684,7 @@ async fn run_edits(
             elapsed_ms: started.elapsed().as_millis() as u64,
             rows: result.as_ref().ok().map(|_| 1),
             error: result.as_ref().err().map(|e| e.to_string()),
+            change: None,
         };
         this.update(cx, |t, cx| {
             if settings(cx).history.enabled {
@@ -1543,6 +2708,30 @@ async fn run_edits(
             } else {
                 collect(&session, "RELEASE SAVEPOINT tabula_edit").await?;
             }
+            let pairs: Vec<(Option<Row>, Option<Row>)> = changes
+                .iter()
+                .zip(&saved)
+                .map(|(c, (_, after))| (c.before.clone(), after.clone()))
+                .collect();
+            this.update(cx, |t, cx| {
+                let record = target.change_record(t.database.clone(), &pairs);
+                let entry = HistoryEntry {
+                    at: HistoryEntry::now_ms(),
+                    connection_id: source.id.clone(),
+                    source: source_label(&source, t.database.as_deref()),
+                    sql: changes
+                        .iter()
+                        .map(|c| format!("{};", c.sql))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    elapsed_ms: save_started.elapsed().as_millis() as u64,
+                    rows: Some(saved.len() as u64),
+                    error: None,
+                    change: Some(record),
+                };
+                t.log_changes(vec![entry], own_tx, cx);
+            })
+            .ok();
             Ok(saved)
         }
         Some(e) => {
@@ -1559,6 +2748,18 @@ async fn run_edits(
             }
             Err(e)
         }
+    }
+}
+
+/// `user@host:port/db` of `config`, in `database` when the console switched.
+pub fn target_in(config: &tabula_core::ConnectionConfig, database: Option<&str>) -> String {
+    match database {
+        Some(db) if config.kind != tabula_core::DriverKind::Sqlite => {
+            let mut config = config.clone();
+            config.database = Some(db.to_owned());
+            config.display_target()
+        }
+        _ => config.display_target(),
     }
 }
 
@@ -1614,5 +2815,40 @@ mod tests {
     fn casts_and_strings_are_not_parameters() {
         let plan = vec![planned("SELECT a::text, ':x' FROM t")];
         assert!(param_names(&plan, Dialect::Postgres).is_empty());
+    }
+}
+
+/// Whether MySQL already committed the open transaction for a statement
+/// that commits implicitly. The commit happens after parsing, so only a
+/// syntax error (1064) leaves the transaction open; a failure while running
+/// (unknown column, duplicate name, missing table...) comes after it.
+fn committed_implicitly<T>(outcome: &Result<T, Error>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(Error::Query(q)) => q.code.as_deref() != Some("1064"),
+        // Cancelled or connection lost: unknown, the session handling
+        // decides what is still open.
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod implicit_commit_tests {
+    use super::committed_implicitly;
+    use tabula_core::{Error, QueryError};
+
+    fn query_err(code: &str) -> Result<(), Error> {
+        let mut q = QueryError::new("x");
+        q.code = Some(code.into());
+        Err(Error::Query(q))
+    }
+
+    #[test]
+    fn only_syntax_errors_keep_the_transaction() {
+        assert!(committed_implicitly(&Ok::<(), Error>(())));
+        assert!(committed_implicitly(&query_err("1060"))); // duplicate column
+        assert!(committed_implicitly(&query_err("1146"))); // no such table
+        assert!(!committed_implicitly(&query_err("1064"))); // syntax
+        assert!(!committed_implicitly(&Err::<(), _>(Error::Cancelled)));
     }
 }

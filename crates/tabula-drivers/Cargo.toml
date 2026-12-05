@@ -7,7 +7,7 @@ description = "Database drivers for Tabula"
 
 [features]
 default = ["postgres", "mysql", "sqlite", "ssh"]
-postgres = ["dep:tokio-postgres", "dep:postgres-protocol", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
+postgres = ["dep:tokio-postgres", "dep:postgres-protocol", "dep:fallible-iterator", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
 mysql = ["dep:mysql_async"]
 sqlite = ["dep:rusqlite"]
 tls = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
@@ -26,6 +26,7 @@ uuid = "1"
 # PostgreSQL
 tokio-postgres = { version = "0.7", optional = true, features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 postgres-protocol = { version = "0.6", optional = true }
+fallible-iterator = { version = "0.2", optional = true }
 bytes = { version = "1", optional = true }
 tokio-postgres-rustls = { version = "0.14", optional = true, features = ["ring"] }
 
@@ -47,3 +48,4 @@ rusqlite = { version = "0.43", optional = true, features = ["bundled", "column_d
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
+tabula-sql = { path = "../tabula-sql" }

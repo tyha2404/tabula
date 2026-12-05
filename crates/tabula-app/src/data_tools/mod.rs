@@ -9,7 +9,7 @@ mod export;
 mod import;
 mod logic;
 mod multi;
-mod presets;
+pub(crate) mod presets;
 mod schema_compare;
 mod sql_diff;
 mod transfer;
@@ -24,6 +24,34 @@ use tabula_core::{Connection, DriverKind, QueryEvent, Row};
 
 use crate::tools::ToolContext;
 use crate::workspace::Workspace;
+
+/// Ask before a data tool writes to a Production connection (other
+/// environments run `on_ok` straight away).
+pub(crate) fn confirm_production(
+    window: &mut Window,
+    cx: &mut App,
+    production: bool,
+    description: String,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    if !production {
+        return on_ok(window, cx);
+    }
+    let on_ok = std::rc::Rc::new(on_ok);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let on_ok = on_ok.clone();
+        alert
+            .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+            .title("Write to PRODUCTION?")
+            .description(description.clone())
+            .show_cancel(true)
+            .ok_text("Run")
+            .on_ok(move |_, window, cx| {
+                on_ok(window, cx);
+                true
+            })
+    });
+}
 
 /// Run one statement, returning its rows.
 pub(crate) async fn query(conn: &dyn Connection, sql: &str) -> tabula_core::Result<Vec<Row>> {

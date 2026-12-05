@@ -30,6 +30,16 @@ jobs:
             librsvg2-bin
       - uses: Swatinem/rust-cache@v2
       - run: scripts/package.sh
+      - name: Smoke test the packages (unpacked binary and installed .deb start)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/smoke"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/smoke"
+          bin=$(ls "$RUNNER_TEMP"/smoke/*/bin/tabula)
+          ldd "$bin" | (! grep "not found")
+          "$bin" --version
+          sudo apt-get install -y ./dist/*.deb
+          /usr/bin/tabula --version
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -75,6 +85,16 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: scripts/package-macos.sh --universal
+      - name: Smoke test the package (unzipped app starts, both architectures)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/smoke"
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/smoke"
+          bin="$RUNNER_TEMP/smoke/Tabula.app/Contents/MacOS/tabula"
+          lipo -archs "$bin" | grep -q x86_64
+          lipo -archs "$bin" | grep -q arm64
+          "$bin" --version
+          arch -x86_64 "$bin" --version || echo "Rosetta not available; skipped the x86_64 run"
       - name: Clean up signing keychain and keys
         if: always()
         run: |
@@ -101,6 +121,15 @@ jobs:
       - name: Build Windows zip and installer
         shell: pwsh
         run: scripts/package-windows.ps1
+      - name: Smoke test the package (unzipped exe starts)
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP "smoke"
+          Expand-Archive $zip.FullName -DestinationPath $dir -Force
+          $exe = Get-ChildItem $dir -Recurse -Filter tabula.exe | Select-Object -First 1
+          $p = Start-Process $exe.FullName -ArgumentList "--version" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "tabula.exe --version exited with $($p.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows

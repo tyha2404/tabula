@@ -218,14 +218,29 @@ impl Task {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiContext {
     pub dialect: Dialect,
-    /// Schema description from `tabula_sql::build_schema_context`.
+    /// The database the conversation is about, if known.
+    pub database: Option<String>,
+    /// Schema description from `tabula_sql::build_focused_schema_context`.
     pub schema: String,
     pub production: bool,
 }
 
+/// One earlier turn of a conversation: the user message as it was sent
+/// (see [`Prompt::user`]) and the assistant's full answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exchange {
+    pub user: String,
+    pub assistant: String,
+}
+
+/// Earlier turns kept in a request; older ones are dropped.
+pub const MAX_HISTORY: usize = 10;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prompt {
     pub system: String,
+    /// Earlier turns of the conversation, oldest first.
+    pub history: Vec<Exchange>,
     pub user: String,
 }
 
@@ -238,16 +253,22 @@ fn dialect_name(d: Dialect) -> &'static str {
     }
 }
 
-/// Build the prompt for `task`.
-pub fn build_prompt(task: &Task, ctx: &AiContext) -> Prompt {
+/// Build the prompt for `task`, after the earlier turns in `history`
+/// (only the last [`MAX_HISTORY`] are kept).
+pub fn build_prompt(task: &Task, ctx: &AiContext, history: &[Exchange]) -> Prompt {
     let dialect = dialect_name(ctx.dialect);
+    let database = match &ctx.database {
+        Some(name) => format!(" named `{name}`"),
+        None => String::new(),
+    };
     let mut system = format!(
         "You are the SQL assistant of Tabula, a database IDE. The user works with a \
-         {dialect} database. Answer in the language the user writes in. When you give \
-         SQL, put exactly one statement in a single ```sql fenced block, valid for \
+         {dialect} database{database}. Answer in the language the user writes in. When you \
+         give SQL, put exactly one statement in a single ```sql fenced block, valid for \
          {dialect}, using only tables and columns from the schema below; say so if the \
          schema cannot answer the question instead of inventing names. Prefer read-only \
-         queries unless the user asks for a change. Keep explanations short."
+         queries unless the user asks for a change. Follow-up messages refine the earlier \
+         ones in this conversation. Keep explanations short."
     );
     if ctx.schema.trim().is_empty() {
         system.push_str("\n\nNo schema information is available.");
@@ -287,7 +308,37 @@ pub fn build_prompt(task: &Task, ctx: &AiContext) -> Prompt {
              batched migration in the ```sql block.\n```sql\n{sql}\n```"
         ),
     };
-    Prompt { system, user }
+    // Small local models drift to English when only the system prompt names
+    // the language: repeat it next to the question.
+    let written = match task {
+        Task::GenerateSql { question } => Some(question.as_str()),
+        _ => history.last().map(|e| e.user.as_str()),
+    };
+    let mut user = user;
+    if let Some(language) = written.and_then(reply_language) {
+        user.push_str("\n\n");
+        user.push_str(language);
+    }
+    let skip = history.len().saturating_sub(MAX_HISTORY);
+    Prompt {
+        system,
+        history: history[skip..].to_vec(),
+        user,
+    }
+}
+
+/// A reminder of the reply language when `text` is not plain English.
+fn reply_language(text: &str) -> Option<&'static str> {
+    let vietnamese = text
+        .chars()
+        .any(|c| "ăâđêôơưĂÂĐÊÔƠƯ".contains(c) || ('\u{1EA0}'..='\u{1EF9}').contains(&c));
+    if vietnamese {
+        Some("Trả lời bằng tiếng Việt (Reply in Vietnamese).")
+    } else if text.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        Some("Reply in the same language as this question.")
+    } else {
+        None
+    }
 }
 
 /// JSON body of the request for the configured provider.
@@ -297,30 +348,62 @@ pub fn request_body(cfg: &AiConfig, prompt: &Prompt) -> Json {
     } else {
         cfg.model.trim()
     };
+    // (role, text) of every turn, the new question last.
+    let turns: Vec<(&str, &str)> = prompt
+        .history
+        .iter()
+        .flat_map(|e| {
+            [
+                ("user", e.user.as_str()),
+                ("assistant", e.assistant.as_str()),
+            ]
+        })
+        .chain([("user", prompt.user.as_str())])
+        .collect();
+    let chat = |turns: &[(&str, &str)]| -> Vec<Json> {
+        turns
+            .iter()
+            .map(|(role, text)| json!({ "role": role, "content": text }))
+            .collect()
+    };
     match cfg.provider {
         AiProvider::Anthropic => json!({
             "model": model,
             "max_tokens": MAX_TOKENS,
             "stream": true,
             "system": prompt.system,
-            "messages": [{ "role": "user", "content": prompt.user }],
+            "messages": chat(&turns),
             "thinking": { "type": "adaptive" },
             "output_config": { "effort": cfg.effort },
             "fallbacks": "default",
         }),
-        AiProvider::Google => json!({
-            "system_instruction": { "parts": [{ "text": prompt.system }] },
-            "contents": [{ "role": "user", "parts": [{ "text": prompt.user }] }],
-            "generationConfig": { "maxOutputTokens": MAX_TOKENS },
-        }),
-        AiProvider::OpenAi | AiProvider::Local => json!({
-            "model": model,
-            "stream": true,
-            "messages": [
-                { "role": "system", "content": prompt.system },
-                { "role": "user", "content": prompt.user }
-            ],
-        }),
+        AiProvider::Google => {
+            let contents: Vec<Json> = turns
+                .iter()
+                .map(|(role, text)| {
+                    let role = if *role == "assistant" {
+                        "model"
+                    } else {
+                        "user"
+                    };
+                    json!({ "role": role, "parts": [{ "text": text }] })
+                })
+                .collect();
+            json!({
+                "system_instruction": { "parts": [{ "text": prompt.system }] },
+                "contents": contents,
+                "generationConfig": { "maxOutputTokens": MAX_TOKENS },
+            })
+        }
+        AiProvider::OpenAi | AiProvider::Local => {
+            let mut messages = vec![json!({ "role": "system", "content": prompt.system })];
+            messages.extend(chat(&turns));
+            json!({
+                "model": model,
+                "stream": true,
+                "messages": messages,
+            })
+        }
     }
 }
 
@@ -358,10 +441,21 @@ pub async fn ask(
     cfg: &AiConfig,
     ctx: &AiContext,
     task: &Task,
+    on_text: impl FnMut(&str),
+) -> Result<Answer, AiError> {
+    ask_with_history(cfg, ctx, &[], task, on_text).await
+}
+
+/// [`ask`] as a follow-up to the earlier turns in `history`.
+pub async fn ask_with_history(
+    cfg: &AiConfig,
+    ctx: &AiContext,
+    history: &[Exchange],
+    task: &Task,
     mut on_text: impl FnMut(&str),
 ) -> Result<Answer, AiError> {
     let key = check_allowed(cfg, ctx)?;
-    let prompt = build_prompt(task, ctx);
+    let prompt = build_prompt(task, ctx, history);
     let base = if cfg.base_url.trim().is_empty() {
         cfg.provider.default_base_url()
     } else {
@@ -650,6 +744,7 @@ mod tests {
     fn ctx() -> AiContext {
         AiContext {
             dialect: Dialect::Postgres,
+            database: Some("shop".into()),
             schema: "users(id int, name text)".into(),
             production: false,
         }
@@ -709,8 +804,10 @@ mod tests {
                 question: "tổng doanh thu theo tháng".into(),
             },
             &ctx(),
+            &[],
         );
         assert!(p.system.contains("PostgreSQL"));
+        assert!(p.system.contains("named `shop`"));
         assert!(p.system.contains("users(id int, name text)"));
         assert!(p.user.contains("tổng doanh thu theo tháng"));
         let body = request_body(&enabled(), &p);
@@ -718,6 +815,73 @@ mod tests {
         assert_eq!(body["stream"], true);
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn the_reply_language_is_repeated_next_to_the_question() {
+        let ask = |q: &str| {
+            let task = Task::GenerateSql { question: q.into() };
+            build_prompt(&task, &ctx(), &[]).user
+        };
+        assert!(ask("Tổng tiền theo khách hàng").contains("tiếng Việt"));
+        assert!(ask("顧客ごとの売上").contains("same language"));
+        assert!(!ask("total per customer").contains("Reply in"));
+        // A follow-up SQL task keeps the language of the conversation.
+        let history = [Exchange {
+            user: "Đếm đơn hàng".into(),
+            assistant: "…".into(),
+        }];
+        let task = Task::Explain {
+            sql: "SELECT 1".into(),
+        };
+        assert!(
+            build_prompt(&task, &ctx(), &history)
+                .user
+                .contains("tiếng Việt")
+        );
+    }
+
+    #[test]
+    fn follow_ups_carry_the_conversation() {
+        let history: Vec<Exchange> = (0..MAX_HISTORY + 2)
+            .map(|i| Exchange {
+                user: format!("q{i}"),
+                assistant: format!("a{i}"),
+            })
+            .collect();
+        let task = Task::GenerateSql {
+            question: "only VIP customers".into(),
+        };
+        let p = build_prompt(&task, &ctx(), &history);
+        assert_eq!(p.history.len(), MAX_HISTORY);
+        assert_eq!(p.history[0].user, "q2", "the oldest turns are dropped");
+
+        let body = request_body(&enabled(), &p);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), MAX_HISTORY * 2 + 1);
+        assert_eq!(messages[0]["content"], "q2");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert!(
+            messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("VIP")
+        );
+
+        let google = AiConfig {
+            provider: AiProvider::Google,
+            ..enabled()
+        };
+        let body = request_body(&google, &p);
+        assert_eq!(body["contents"][1]["role"], "model");
+
+        let openai = AiConfig {
+            provider: AiProvider::OpenAi,
+            ..enabled()
+        };
+        let body = request_body(&openai, &p);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][2]["role"], "assistant");
     }
 
     #[test]
@@ -789,6 +953,7 @@ mod tests {
                 question: "count users".into(),
             },
             &ctx(),
+            &[],
         );
         let body = request_body(&cfg, &p);
         assert!(
@@ -827,6 +992,7 @@ mod tests {
                 question: "list users".into(),
             },
             &ctx(),
+            &[],
         );
         let body = request_body(&cfg, &p);
         assert_eq!(body["model"], OPENAI_DEFAULT_MODEL);
@@ -886,6 +1052,7 @@ mod tests {
                 sql: "DELETE FROM users;".into(),
             },
             &ctx(),
+            &[],
         );
         assert!(p.user.contains("Production safety"));
         let body = request_body(&cfg, &p);

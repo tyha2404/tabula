@@ -161,7 +161,7 @@ pub fn statement_at(sql: &str, offset: usize, dialect: Dialect) -> Option<Statem
         .iter()
         .find(|s| s.range.start <= offset && offset <= s.range.end)
     {
-        return Some(s.clone());
+        return Some(narrow_to_block(s, offset, dialect));
     }
     let line = line_col(sql, offset).0;
     let on_line = |s: &&Statement| {
@@ -183,6 +183,110 @@ pub fn statement_at(sql: &str, offset: usize, dialect: Dialect) -> Option<Statem
         return Some(s.clone());
     }
     statements.into_iter().rev().find(|s| s.range.end <= offset)
+}
+
+/// Words that start a new statement when they open a line after a blank
+/// line (so `SELECT 1⏎⏎SELECT 2` without `;` runs one query, not both).
+const STATEMENT_STARTS: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "TRUNCATE", "WITH",
+    "EXPLAIN", "SHOW", "GRANT", "REVOKE", "MERGE", "CALL", "SET", "VACUUM", "ANALYZE",
+];
+
+/// Words after which a statement clearly goes on (a blank line after them
+/// is formatting, not the end of the statement).
+const CONTINUES: &[&str] = &[
+    "AS",
+    "UNION",
+    "ALL",
+    "EXCEPT",
+    "INTERSECT",
+    "AND",
+    "OR",
+    "ON",
+    "WHERE",
+    "FROM",
+    "JOIN",
+    "SELECT",
+    "THEN",
+    "ELSE",
+    "BY",
+    "SET",
+    "VALUES",
+    "INTO",
+    "NOT",
+    "IN",
+];
+
+/// Within a statement that has no `;` between its parts, the part separated
+/// by blank lines that holds the cursor. Statements with bodies (`BEGIN`,
+/// dollar-quoted) or blank lines inside parentheses are returned whole.
+fn narrow_to_block(stmt: &Statement, offset: usize, dialect: Dialect) -> Statement {
+    let text = &stmt.text;
+    let tokens: Vec<Token> = Lexer::new(text, dialect).collect();
+    let is_body = tokens.iter().any(|t| {
+        (t.kind == TokenKind::Word && t.text(text).eq_ignore_ascii_case("BEGIN"))
+            || (t.kind == TokenKind::String && t.text(text).starts_with('$'))
+    });
+    if is_body {
+        return stmt.clone();
+    }
+    let blank =
+        |t: &Token| t.kind == TokenKind::Whitespace && t.text(text).matches('\n').count() >= 2;
+    let mut cuts = Vec::new(); // (end of previous block, start of next)
+    let mut depth = 0i32;
+    let mut prev: Option<&Token> = None;
+    let mut block_starts_with_with = false;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.text(text) {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && blank(t) {
+            let next = tokens[i + 1..].iter().find(|t| !t.is_trivia());
+            let starts = next.is_some_and(|n| {
+                n.kind == TokenKind::Word
+                    && STATEMENT_STARTS
+                        .iter()
+                        .any(|w| n.text(text).eq_ignore_ascii_case(w))
+            });
+            let goes_on = prev.is_some_and(|p| {
+                let w = p.text(text);
+                matches!(w, "," | "(" | "=" | "+" | "-" | "*" | "/")
+                    || CONTINUES.iter().any(|c| w.eq_ignore_ascii_case(c))
+                    // `WITH x AS (…)` then the main query.
+                    || (block_starts_with_with && w == ")")
+            });
+            if let (true, false, Some(p), Some(n)) = (starts, goes_on, prev, next) {
+                cuts.push((p.range.end, n.range.start));
+                block_starts_with_with = n.text(text).eq_ignore_ascii_case("WITH");
+            }
+        }
+        if !t.is_trivia() {
+            if prev.is_none() {
+                block_starts_with_with = t.text(text).eq_ignore_ascii_case("WITH");
+            }
+            prev = Some(t);
+        }
+    }
+    if cuts.is_empty() {
+        return stmt.clone();
+    }
+    let local = offset.saturating_sub(stmt.range.start);
+    let mut start = 0;
+    let mut end = text.len();
+    for &(prev_end, next_start) in &cuts {
+        if local >= next_start {
+            start = next_start;
+        } else {
+            end = prev_end;
+            break;
+        }
+    }
+    Statement {
+        text: text[start..end].to_owned(),
+        range: stmt.range.start + start..stmt.range.start + end,
+    }
 }
 
 #[cfg(test)]
@@ -289,5 +393,41 @@ mod tests {
         assert_eq!(at("\n\nSELECT 3", 1).as_deref(), Some("SELECT 2"));
         assert_eq!(at("SELECT 3", 8).as_deref(), Some("SELECT 3"));
         assert_eq!(statement_at("", 0, Dialect::Generic), None);
+    }
+
+    #[test]
+    fn blank_lines_separate_statements_without_semicolons() {
+        let sql = "SELECT * FROM a\n\nSELECT * FROM b\nWHERE x = 1\n\n\nUPDATE c SET y = 2";
+        let at = |needle: &str| {
+            let offset = sql.find(needle).unwrap() + 2;
+            statement_at(sql, offset, Dialect::Postgres).map(|s| (s.text, s.range))
+        };
+        let (text, range) = at("FROM b").unwrap();
+        assert_eq!(text, "SELECT * FROM b\nWHERE x = 1");
+        assert_eq!(&sql[range], text);
+        assert_eq!(at("FROM a").unwrap().0, "SELECT * FROM a");
+        assert_eq!(at("UPDATE").unwrap().0, "UPDATE c SET y = 2");
+        // Running the whole script still splits only at `;`.
+        assert_eq!(split(sql, Dialect::Postgres).len(), 1);
+    }
+
+    #[test]
+    fn blank_lines_inside_one_statement_are_kept() {
+        let cases = [
+            // CTE then its main query.
+            "WITH x AS (\n  SELECT 1\n)\n\nSELECT * FROM x",
+            // Subquery with a blank line inside parentheses.
+            "SELECT * FROM t WHERE id IN (\n\nSELECT id FROM u)",
+            // Set operation.
+            "SELECT 1\nUNION\n\nSELECT 2",
+            // Clause after a blank line, not a new statement.
+            "SELECT *\nFROM t\n\nWHERE a = 1\n\nORDER BY a",
+            // Function body.
+            "CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n\nSELECT 1;\nEND $$ LANGUAGE plpgsql",
+        ];
+        for sql in cases {
+            let s = statement_at(sql, sql.len() - 1, Dialect::Postgres).unwrap();
+            assert_eq!(s.text, sql, "{sql:?}");
+        }
     }
 }

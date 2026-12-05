@@ -21,9 +21,8 @@ use tokio::sync::Mutex;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// `character_set` of binary columns (BLOB, BINARY, VARBINARY).
 const BINARY_CHARSET: u16 = 63;
-/// Server error codes meaning "the statement was killed".
+/// Server error code meaning "the statement was killed".
 const ER_QUERY_INTERRUPTED: u16 = 1317;
-const ER_QUERY_TIMEOUT: u16 = 3024;
 
 const SYSTEM_SCHEMAS: [&str; 4] = ["information_schema", "mysql", "performance_schema", "sys"];
 
@@ -73,6 +72,13 @@ impl Driver for MySqlDriver {
                 .await
                 .map_err(map_error)?;
         }
+        for sql in session_timeout_statements(config) {
+            // MySQL and MariaDB name the statement limit differently; the
+            // other one fails with "unknown variable", which is fine.
+            if let Err(e) = conn.query_drop(&sql).await {
+                tracing::debug!("{sql}: {e}");
+            }
+        }
         let connection_id = conn.id();
         Ok(Arc::new(MySqlConnection {
             conn: Arc::new(Mutex::new(conn)),
@@ -80,6 +86,29 @@ impl Driver for MySqlDriver {
             connection_id,
         }))
     }
+}
+
+/// `SET SESSION` statements for the connection's timeouts. The lock limit
+/// covers both row locks (`innodb_lock_wait_timeout`) and metadata locks
+/// (`lock_wait_timeout`, what an `ALTER TABLE` waits on). MySQL has no
+/// idle-in-transaction limit; the app warns about open transactions instead.
+fn session_timeout_statements(config: &ConnectionConfig) -> Vec<String> {
+    let t = config.session_timeouts();
+    let mut out = Vec::new();
+    if let Some(s) = t.lock_secs {
+        out.push(format!(
+            "SET SESSION innodb_lock_wait_timeout = {s}, lock_wait_timeout = {s}"
+        ));
+    }
+    if let Some(s) = t.statement_secs {
+        // MySQL: SELECT only, in ms. MariaDB: every statement, in seconds.
+        out.push(format!(
+            "SET SESSION max_execution_time = {}",
+            u64::from(s) * 1000
+        ));
+        out.push(format!("SET SESSION max_statement_time = {s}"));
+    }
+    out
 }
 
 fn ssl_opts(config: &ConnectionConfig) -> SslOpts {
@@ -140,6 +169,11 @@ fn to_opts(config: &ConnectionConfig, ssl: Option<SslOpts>) -> Opts {
         .conn_ttl(None)
         .wait_timeout(None)
         .ssl_opts(ssl)
+        // Report rows *matched* by UPDATE (like JDBC), so a grid save can
+        // tell "no row matched" from "the row already held these values".
+        .client_found_rows(true)
+        // Notice a dead peer within about a minute, not two hours.
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .into()
 }
 
@@ -632,6 +666,15 @@ impl CancelHandle for MySqlCancel {
         let _ = conn.disconnect().await;
         Ok(())
     }
+
+    async fn terminate(&self) -> Result<()> {
+        let mut conn = open(&self.opts, Duration::from_secs(10)).await?;
+        conn.query_drop(format!("KILL {}", self.connection_id))
+            .await
+            .map_err(map_error)?;
+        let _ = conn.disconnect().await;
+        Ok(())
+    }
 }
 
 fn connect_error(e: mysql_async::Error) -> Error {
@@ -643,11 +686,7 @@ fn connect_error(e: mysql_async::Error) -> Error {
 
 fn map_error(e: mysql_async::Error) -> Error {
     match e {
-        mysql_async::Error::Server(s)
-            if s.code == ER_QUERY_INTERRUPTED || s.code == ER_QUERY_TIMEOUT =>
-        {
-            Error::Cancelled
-        }
+        mysql_async::Error::Server(s) if s.code == ER_QUERY_INTERRUPTED => Error::Cancelled,
         mysql_async::Error::Server(s) => Error::Query(QueryError {
             message: s.message,
             code: Some(s.code.to_string()),
@@ -657,5 +696,27 @@ fn map_error(e: mysql_async::Error) -> Error {
         }),
         mysql_async::Error::Io(e) => Error::Connect(e.to_string()),
         other => Error::Query(QueryError::new(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::session_timeout_statements;
+    use tabula_core::{ConnectionConfig, DriverKind, Environment, OPT_LOCK_TIMEOUT};
+
+    #[test]
+    fn production_gets_a_lock_timeout() {
+        let mut c = ConnectionConfig::new(DriverKind::MySql);
+        assert!(session_timeout_statements(&c).is_empty());
+        c.environment = Environment::Production;
+        assert_eq!(
+            session_timeout_statements(&c),
+            ["SET SESSION innodb_lock_wait_timeout = 10, lock_wait_timeout = 10"]
+        );
+        c.options.insert(OPT_LOCK_TIMEOUT.into(), "3".into());
+        assert_eq!(
+            session_timeout_statements(&c)[0],
+            "SET SESSION innodb_lock_wait_timeout = 3, lock_wait_timeout = 3"
+        );
     }
 }

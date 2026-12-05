@@ -5,6 +5,7 @@
 //! once), foreign keys are added after the data, and every table's row count
 //! is verified. Configurations can be saved as presets and re-run.
 
+use crate::pick;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -298,6 +299,24 @@ impl TransferPanel {
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let endpoint = match self.options(cx) {
+            Ok((_, endpoint, _)) => endpoint,
+            Err(e) => return self.fail(e, cx),
+        };
+        let description = format!("This transfer writes rows into {}.", endpoint.label());
+        let this = cx.entity().downgrade();
+        super::confirm_production(
+            window,
+            cx,
+            endpoint.is_production(),
+            description,
+            move |window, cx| {
+                this.update(cx, |this, cx| this.start_now(window, cx)).ok();
+            },
+        );
+    }
+
+    fn start_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (options, endpoint, database) = match self.options(cx) {
             Ok(o) => o,
             Err(e) => return self.fail(e, cx),
@@ -503,6 +522,7 @@ impl Render for TransferPanel {
                 .child(
                     div().w(px(170.)).flex_none().child(
                         Checkbox::new(SharedString::from(format!("tr-t-{i}")))
+                            .small()
                             .label(name.clone())
                             .checked(*on)
                             .on_click(cx.listener(move |this, v: &bool, _, cx| {
@@ -513,21 +533,31 @@ impl Render for TransferPanel {
                             })),
                     ),
                 )
-                .child(
+                .child({
+                    let label = st.map_or(String::new(), |s| {
+                        let mut l = s.state.label();
+                        if s.created {
+                            l.push_str(" · created");
+                        }
+                        l
+                    });
+                    // Errors are long: the cell truncates, the tooltip shows all.
+                    let tip = SharedString::from(label.clone());
                     div()
+                        .id(("tr-state", i))
                         .flex_1()
                         .min_w_0()
                         .text_xs()
                         .truncate()
                         .text_color(state_color)
-                        .child(st.map_or(String::new(), |s| {
-                            let mut l = s.state.label();
-                            if s.created {
-                                l.push_str(" · created");
-                            }
-                            l
-                        })),
-                )
+                        .when(!tip.is_empty(), |this| {
+                            this.tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                        })
+                        .child(label)
+                })
                 .child(cell(
                     85.,
                     st.and_then(|s| s.source_rows)
@@ -575,8 +605,20 @@ impl Render for TransferPanel {
                                     .truncate()
                                     .child(format!("Current: {}", self.ctx.source.display_name())),
                             )
-                            .child(div().w(px(130.)).child(Input::new(&self.database).small()))
-                            .child(div().w(px(120.)).child(Input::new(&self.schema).small()))
+                            .child(pick::field(
+                                "tr-db-pick",
+                                &self.database,
+                                130.,
+                                "Pick a database",
+                                pick::databases(&self.ctx),
+                            ))
+                            .child(pick::field(
+                                "tr-schema-pick",
+                                &self.schema,
+                                120.,
+                                "Pick a schema",
+                                pick::schemas(&self.ctx, Some(self.database.clone())),
+                            ))
                             .child(
                                 Button::new("tr-load")
                                     .small()
@@ -594,6 +636,7 @@ impl Render for TransferPanel {
                             .child(div().w(px(56.)))
                             .child(
                                 Checkbox::new("tr-create")
+                                    .small()
                                     .label("Create missing tables")
                                     .checked(self.create)
                                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -603,6 +646,7 @@ impl Render for TransferPanel {
                             )
                             .child(
                                 Checkbox::new("tr-fks")
+                                    .small()
                                     .label("Add foreign keys after")
                                     .checked(self.foreign_keys)
                                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -612,6 +656,7 @@ impl Render for TransferPanel {
                             )
                             .child(
                                 Checkbox::new("tr-truncate")
+                                    .small()
                                     .label("Empty existing tables first")
                                     .checked(self.truncate)
                                     .on_click(cx.listener(|this, v: &bool, _, cx| {
@@ -620,9 +665,21 @@ impl Render for TransferPanel {
                                     })),
                             )
                             .child(label("Parallel"))
-                            .child(div().w(px(40.)).child(Input::new(&self.parallel).small()))
+                            .child(pick::field(
+                                "tr-parallel-pick",
+                                &self.parallel,
+                                56.,
+                                "Tables copied at the same time",
+                                pick::fixed(pick::PARALLEL),
+                            ))
                             .child(label("Batch"))
-                            .child(div().w(px(70.)).child(Input::new(&self.batch).small())),
+                            .child(pick::field(
+                                "tr-batch-pick",
+                                &self.batch,
+                                70.,
+                                "Rows per INSERT batch",
+                                pick::fixed(pick::BATCH_SIZES),
+                            )),
                     )
                     .child(
                         h_flex()
@@ -716,7 +773,7 @@ impl Render for TransferPanel {
                                     )))
                                     .child(
                                         Button::new("tr-all")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("All")
                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -726,7 +783,7 @@ impl Render for TransferPanel {
                                     )
                                     .child(
                                         Button::new("tr-none")
-                                            .xsmall()
+                                            .small()
                                             .ghost()
                                             .label("None")
                                             .on_click(cx.listener(|this, _, _, cx| {

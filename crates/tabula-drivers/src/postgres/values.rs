@@ -204,9 +204,69 @@ fn decode(ty: &Type, raw: &[u8]) -> Result<Value, BoxError> {
         _ => match ty.kind() {
             Kind::Enum(_) => Value::Text(text(raw)?),
             Kind::Domain(base) => return decode(base, raw),
+            Kind::Array(element) => Value::Text(array_to_literal(element, raw)?),
             _ => Value::Unsupported(ty.name().to_owned()),
         },
     })
+}
+
+/// Decode a binary array into PostgreSQL's array literal (`{1,2}`,
+/// `{{a,"b c"},{NULL,d}}`), which the server reads back as the column type.
+fn array_to_literal(element: &Type, raw: &[u8]) -> Result<String, BoxError> {
+    use fallible_iterator::FallibleIterator as _;
+    let array = wire::array_from_sql(raw)?;
+    let dims: Vec<usize> = array
+        .dimensions()
+        .map(|d| Ok(d.len.max(0) as usize))
+        .collect()?;
+    let mut items = Vec::new();
+    let mut values = array.values();
+    while let Some(v) = values.next()? {
+        items.push(match v {
+            None => "NULL".to_owned(),
+            Some(bytes) => array_item(&decode(element, bytes)?),
+        });
+    }
+    if dims.is_empty() {
+        return Ok("{}".into());
+    }
+    Ok(nest(&items, &dims))
+}
+
+fn nest(items: &[String], dims: &[usize]) -> String {
+    let (first, rest) = dims.split_first().expect("dimensions");
+    let chunk = rest.iter().product::<usize>().max(1);
+    let parts: Vec<String> = (0..*first)
+        .map(|i| {
+            let slice = &items[(i * chunk).min(items.len())..((i + 1) * chunk).min(items.len())];
+            if rest.is_empty() {
+                slice.join(",")
+            } else {
+                nest(slice, rest)
+            }
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
+/// One element of an array literal, quoted when it needs to be.
+fn array_item(value: &Value) -> String {
+    let text = match value {
+        Value::Null => return "NULL".into(),
+        Value::Bytes(b) => hex_bytea(b),
+        Value::Text(s) | Value::Json(s) | Value::Decimal(s) => s.clone(),
+        v => v.display().into_owned(),
+    };
+    let plain = !text.is_empty()
+        && !text.eq_ignore_ascii_case("null")
+        && !text
+            .chars()
+            .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
+    if plain {
+        text
+    } else {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }
 
 /// Decode the binary `numeric` format into an exact decimal string.
@@ -401,5 +461,17 @@ mod tests {
             interval_to_string(&interval(-60_000_000, 1, 0)).unwrap(),
             "1 day -00:01:00"
         );
+    }
+
+    #[test]
+    fn array_elements_are_quoted_like_postgres() {
+        assert_eq!(array_item(&Value::Int(3)), "3");
+        assert_eq!(array_item(&Value::Text("a b".into())), "\"a b\"");
+        assert_eq!(array_item(&Value::Text("x\"y".into())), "\"x\\\"y\"");
+        assert_eq!(array_item(&Value::Text("NULL".into())), "\"NULL\"");
+        assert_eq!(array_item(&Value::Null), "NULL");
+        let items: Vec<String> = ["1", "2", "3", "4"].map(String::from).to_vec();
+        assert_eq!(nest(&items, &[2, 2]), "{{1,2},{3,4}}");
+        assert_eq!(nest(&items, &[4]), "{1,2,3,4}");
     }
 }

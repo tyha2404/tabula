@@ -28,6 +28,39 @@ pub struct HistoryEntry {
     pub rows: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Committed data change (change log only): what the rows were before
+    /// and after, and the SQL that puts them back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeRecord>,
+}
+
+/// A cell as text; `None` is SQL NULL.
+pub type CellText = Option<String>;
+
+/// Rows one committed statement (or one grid save) changed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    /// Database the change was made in, when not the connection's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<RowChange>,
+    /// Statements that restore the rows as they were; `None` when they
+    /// cannot be written (see `note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One row: `before` is `None` for an insert, `after` for a delete.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RowChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Vec<CellText>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<CellText>>,
 }
 
 impl HistoryEntry {
@@ -50,6 +83,11 @@ pub struct History {
 impl History {
     pub fn default_path() -> PathBuf {
         crate::config_dir().join("history.jsonl")
+    }
+
+    /// Change log: committed data changes with their undo SQL.
+    pub fn changes_path() -> PathBuf {
+        crate::config_dir().join("changes.jsonl")
     }
 
     /// History that is never written to disk.
@@ -236,7 +274,30 @@ mod tests {
             elapsed_ms: 3,
             rows: Some(1),
             error: None,
+            change: None,
         }
+    }
+
+    #[test]
+    fn change_records_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changes.jsonl");
+        let mut e = entry("UPDATE t SET a = 2 WHERE id = 1", "Prod", 1);
+        e.change = Some(ChangeRecord {
+            database: None,
+            table: "t".into(),
+            columns: vec!["id".into(), "a".into()],
+            rows: vec![RowChange {
+                before: Some(vec![Some("1".into()), None]),
+                after: Some(vec![Some("1".into()), Some("2".into())]),
+            }],
+            undo: Some("UPDATE t SET a = NULL WHERE id = 1;".into()),
+            note: None,
+        });
+        let mut h = History::load(&path);
+        let line = h.push(e.clone()).unwrap();
+        History::append_line(&path, &line).unwrap();
+        assert_eq!(History::load(&path).entries(), &[e]);
     }
 
     #[test]

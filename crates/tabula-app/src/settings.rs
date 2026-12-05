@@ -62,7 +62,17 @@ pub fn apply_appearance(window: &mut Window, cx: &mut App) {
         }
         theme.font_size = px(appearance.ui_font_size);
         theme.mono_font_size = px(appearance.editor_font_size);
-        if !appearance.editor_font_family.is_empty() {
+        if appearance.editor_font_family.is_empty() {
+            // The generic "monospace" is not a font name on macOS or Windows.
+            theme.mono_font_family = if cfg!(target_os = "macos") {
+                "Menlo"
+            } else if cfg!(target_os = "windows") {
+                "Consolas"
+            } else {
+                "DejaVu Sans Mono"
+            }
+            .into();
+        } else {
             theme.mono_font_family = appearance.editor_font_family.clone().into();
         }
     });
@@ -81,12 +91,17 @@ enum Status {
 }
 
 /// Content of the "Settings" dialog.
+/// Index, among the scrolling form's children, of the AI assistant block.
+const AI_SECTION: usize = 1;
+
 pub struct SettingsPanel {
     theme: Entity<SelectState<Vec<Choice<ThemeChoice>>>>,
     ui_font_size: Entity<InputState>,
     editor_font_size: Entity<InputState>,
     editor_font_family: Entity<InputState>,
     open_table_limit: Entity<InputState>,
+    max_result_rows: Entity<InputState>,
+    transaction_warn_minutes: Entity<InputState>,
     ai_provider: Entity<SelectState<Vec<Choice<AiProviderChoice>>>>,
     ai_model: Entity<InputState>,
     ai_effort: Entity<SelectState<Vec<Choice<&'static str>>>>,
@@ -96,6 +111,7 @@ pub struct SettingsPanel {
     ai_key_saved: Option<bool>,
     draft: Settings,
     status: Status,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPanel {}
@@ -144,8 +160,11 @@ impl SettingsPanel {
             editor_font_size: input("13", window, cx),
             editor_font_family: input("platform default", window, cx),
             open_table_limit: input("500", window, cx),
+            max_result_rows: input("0 = no limit", window, cx),
+            transaction_warn_minutes: input("0 = never", window, cx),
             draft: Settings::default(),
             status: Status::None,
+            scroll: ScrollHandle::new(),
         };
         cx.subscribe_in(
             &ai_provider,
@@ -231,11 +250,18 @@ impl SettingsPanel {
         .detach();
     }
 
-    /// Fill the form with the settings in effect.
+    /// Fill the form with the settings in effect, scrolled to the top.
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.load(settings(cx).clone(), window, cx);
         self.status = Status::None;
+        self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    /// Like [`Self::show`], scrolled to the AI assistant section.
+    pub fn show_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(window, cx);
+        self.scroll.scroll_to_top_of_item(AI_SECTION);
     }
 
     fn load(&mut self, s: Settings, window: &mut Window, cx: &mut Context<Self>) {
@@ -263,6 +289,18 @@ impl SettingsPanel {
         set(
             &self.open_table_limit,
             s.query.open_table_limit.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.max_result_rows,
+            s.query.max_result_rows.to_string(),
+            window,
+            cx,
+        );
+        set(
+            &self.transaction_warn_minutes,
+            s.query.transaction_warn_minutes.to_string(),
             window,
             cx,
         );
@@ -312,6 +350,12 @@ impl SettingsPanel {
         s.query.open_table_limit = text(&self.open_table_limit)
             .parse()
             .map_err(|_| "Open table limit: enter a whole number".to_string())?;
+        s.query.max_result_rows = text(&self.max_result_rows)
+            .parse()
+            .map_err(|_| "Max rows in a result: enter a whole number".to_string())?;
+        s.query.transaction_warn_minutes = text(&self.transaction_warn_minutes)
+            .parse()
+            .map_err(|_| "Warn about open transactions: enter whole minutes".to_string())?;
         s.ai.provider = self
             .ai_provider
             .read(cx)
@@ -386,7 +430,9 @@ fn fmt_num(v: f32) -> String {
 }
 
 impl Render for SettingsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shrink with a small window so the dialog's buttons stay on screen.
+        let height = (window.viewport_size().height - px(240.)).clamp(px(240.), px(500.));
         let muted = cx.theme().muted_foreground;
         let d = self.draft.clone();
         let section = |title: &'static str| {
@@ -422,198 +468,239 @@ impl Render for SettingsPanel {
             .child(
                 v_flex()
                     .id("settings-form")
-                    .h(px(500.))
+                    .h(height)
                     .overflow_y_scroll()
                     .gap_2()
                     .pr_2()
-                    .child(section("APPEARANCE"))
-                    .child(field(
-                        "Theme",
-                        Select::new(&self.theme).small().into_any_element(),
-                    ))
-                    .child(field(
-                        "UI font size",
-                        div()
-                            .w(px(100.))
-                            .child(Input::new(&self.ui_font_size).small())
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "Editor font size",
-                        div()
-                            .w(px(100.))
-                            .child(Input::new(&self.editor_font_size).small())
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "Editor font",
-                        Input::new(&self.editor_font_family)
-                            .small()
-                            .into_any_element(),
-                    ))
-                    .child(section("EDITOR"))
-                    .child(field(
-                        "",
+                    .track_scroll(&self.scroll)
+                    .child(
                         v_flex()
-                            .gap_1()
-                            .child(self.checkbox(
-                                "line-numbers",
-                                "Show line numbers",
-                                d.editor.line_numbers,
-                                |s, v| s.editor.line_numbers = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "soft-wrap",
-                                "Wrap long lines",
-                                d.editor.soft_wrap,
-                                |s, v| s.editor.soft_wrap = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "auto-complete",
-                                "Show completions while typing (Ctrl+Space always works)",
-                                d.editor.auto_complete,
-                                |s, v| s.editor.auto_complete = v,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    ))
-                    .child(section("QUERIES"))
-                    .child(field(
-                        "Open table limit",
-                        div()
-                            .w(px(100.))
-                            .child(Input::new(&self.open_table_limit).small())
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "",
-                        v_flex()
-                            .gap_1()
-                            .child(self.checkbox(
-                                "confirm-dangerous",
-                                "Confirm UPDATE/DELETE without WHERE, DROP, TRUNCATE",
-                                d.query.confirm_dangerous,
-                                |s, v| s.query.confirm_dangerous = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "confirm-production",
-                                "Confirm every write on Production connections",
-                                d.query.confirm_production_writes,
-                                |s, v| s.query.confirm_production_writes = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "manual-tx",
-                                "New consoles use manual transactions",
-                                d.query.manual_transactions,
-                                |s, v| s.query.manual_transactions = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "detect-concurrent",
-                                "Detect concurrent changes when saving edited rows",
-                                d.query.detect_concurrent_changes,
-                                |s, v| s.query.detect_concurrent_changes = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "history",
-                                "Record executed statements in Query History",
-                                d.history.enabled,
-                                |s, v| s.history.enabled = v,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    ))
-                    .child(section("SSH"))
-                    .child(field(
-                        "",
-                        self.checkbox(
-                            "trust-new-hosts",
-                            "Trust and remember SSH hosts seen for the first time",
-                            d.ssh.trust_new_hosts,
-                            |s, v| s.ssh.trust_new_hosts = v,
-                            cx,
-                        )
-                        .into_any_element(),
-                    ))
-                    .child(section("AI ASSISTANT"))
-                    .child(field(
-                        "",
-                        v_flex()
-                            .gap_1()
-                            .child(self.checkbox(
-                                "ai-enabled",
-                                "Enable the AI assistant",
-                                d.ai.enabled,
-                                |s, v| s.ai.enabled = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "ai-schema",
-                                "Send table and column names as context (never row data)",
-                                d.ai.send_schema,
-                                |s, v| s.ai.send_schema = v,
-                                cx,
-                            ))
-                            .child(self.checkbox(
-                                "ai-production",
-                                "Allow the assistant on Production connections",
-                                d.ai.allow_production,
-                                |s, v| s.ai.allow_production = v,
-                                cx,
-                            ))
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "Provider",
-                        div()
-                            .w(px(240.))
-                            .child(Select::new(&self.ai_provider).small())
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "Model",
-                        Input::new(&self.ai_model).small().into_any_element(),
-                    ))
-                    .child(field(
-                        "Effort",
-                        div()
-                            .w(px(140.))
-                            .child(Select::new(&self.ai_effort).small())
-                            .into_any_element(),
-                    ))
-                    .child(field(
-                        "Base URL",
-                        Input::new(&self.ai_base_url).small().into_any_element(),
-                    ))
-                    .child(field(
-                        "API key",
-                        h_flex()
                             .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.ai_key).small()))
-                            .child(
-                                Button::new("save-ai-key")
+                            .child(section("APPEARANCE"))
+                            .child(field(
+                                "Theme",
+                                Select::new(&self.theme).small().into_any_element(),
+                            ))
+                            .child(field(
+                                "UI font size",
+                                div()
+                                    .w(px(100.))
+                                    .child(Input::new(&self.ui_font_size).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Editor font size",
+                                div()
+                                    .w(px(100.))
+                                    .child(Input::new(&self.editor_font_size).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Editor font",
+                                Input::new(&self.editor_font_family)
                                     .small()
-                                    .label("Save key")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_ai_key(window, cx)
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(muted).child({
-                                let requires_key = self.selected_ai_provider(cx).requires_api_key();
-                                match self.ai_key_saved {
-                                    None => "",
-                                    Some(true) => "a key is saved",
-                                    Some(false) if !requires_key => "optional (not needed locally)",
-                                    Some(false) => "no key saved",
-                                }
-                            }))
-                            .into_any_element(),
-                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(section("EDITOR"))
+                            .child(field(
+                                "",
+                                v_flex()
+                                    .gap_1()
+                                    .child(self.checkbox(
+                                        "line-numbers",
+                                        "Show line numbers",
+                                        d.editor.line_numbers,
+                                        |s, v| s.editor.line_numbers = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "soft-wrap",
+                                        "Wrap long lines",
+                                        d.editor.soft_wrap,
+                                        |s, v| s.editor.soft_wrap = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "auto-complete",
+                                        "Show completions while typing (Ctrl+Space always works)",
+                                        d.editor.auto_complete,
+                                        |s, v| s.editor.auto_complete = v,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(section("QUERIES"))
+                            .child(field(
+                                "Open table limit",
+                                div()
+                                    .w(px(100.))
+                                    .child(Input::new(&self.open_table_limit).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Max rows in a result",
+                                div()
+                                    .w(px(100.))
+                                    .child(Input::new(&self.max_result_rows).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Warn about transactions open (min)",
+                                div()
+                                    .w(px(100.))
+                                    .child(Input::new(&self.transaction_warn_minutes).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "",
+                                v_flex()
+                                    .gap_1()
+                                    .child(self.checkbox(
+                                        "confirm-dangerous",
+                                        "Confirm UPDATE/DELETE without WHERE, DROP, TRUNCATE",
+                                        d.query.confirm_dangerous,
+                                        |s, v| s.query.confirm_dangerous = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "confirm-production",
+                                        "Confirm every write on Production connections",
+                                        d.query.confirm_production_writes,
+                                        |s, v| s.query.confirm_production_writes = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "manual-tx",
+                                        "New consoles use manual transactions",
+                                        d.query.manual_transactions,
+                                        |s, v| s.query.manual_transactions = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "tables-as-console",
+                                        "Open tables as a console (SQL editor above the grid)",
+                                        d.query.open_tables_as_console,
+                                        |s, v| s.query.open_tables_as_console = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "auto-count",
+                                        "Count all rows (COUNT(*)) when paging on the server",
+                                        d.query.auto_count_rows,
+                                        |s, v| s.query.auto_count_rows = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "detect-concurrent",
+                                        "Detect concurrent changes when saving edited rows",
+                                        d.query.detect_concurrent_changes,
+                                        |s, v| s.query.detect_concurrent_changes = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "history",
+                                        "Record executed statements in Query History",
+                                        d.history.enabled,
+                                        |s, v| s.history.enabled = v,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(section("SSH"))
+                            .child(field(
+                                "",
+                                self.checkbox(
+                                    "trust-new-hosts",
+                                    "Trust and remember SSH hosts seen for the first time",
+                                    d.ssh.trust_new_hosts,
+                                    |s, v| s.ssh.trust_new_hosts = v,
+                                    cx,
+                                )
+                                .into_any_element(),
+                            )),
+                    )
+                    // Child 1 (AI_SECTION): Open Settings from the assistant scrolls here.
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(section("AI ASSISTANT"))
+                            .child(field(
+                                "",
+                                v_flex()
+                                    .gap_1()
+                                    .child(self.checkbox(
+                                        "ai-enabled",
+                                        "Enable the AI assistant",
+                                        d.ai.enabled,
+                                        |s, v| s.ai.enabled = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "ai-schema",
+                                        "Send table and column names as context (never row data)",
+                                        d.ai.send_schema,
+                                        |s, v| s.ai.send_schema = v,
+                                        cx,
+                                    ))
+                                    .child(self.checkbox(
+                                        "ai-production",
+                                        "Allow the assistant on Production connections",
+                                        d.ai.allow_production,
+                                        |s, v| s.ai.allow_production = v,
+                                        cx,
+                                    ))
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Provider",
+                                div()
+                                    .w(px(240.))
+                                    .child(Select::new(&self.ai_provider).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Model",
+                                Input::new(&self.ai_model).small().into_any_element(),
+                            ))
+                            .child(field(
+                                "Effort",
+                                div()
+                                    .w(px(140.))
+                                    .child(Select::new(&self.ai_effort).small())
+                                    .into_any_element(),
+                            ))
+                            .child(field(
+                                "Base URL",
+                                Input::new(&self.ai_base_url).small().into_any_element(),
+                            ))
+                            .child(field(
+                                "API key",
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().child(Input::new(&self.ai_key).small()))
+                                    .child(
+                                        Button::new("save-ai-key")
+                                            .small()
+                                            .label("Save key")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_ai_key(window, cx)
+                                            })),
+                                    )
+                                    .child(div().text_xs().text_color(muted).child({
+                                        let requires_key =
+                                            self.selected_ai_provider(cx).requires_api_key();
+                                        match self.ai_key_saved {
+                                            None => "",
+                                            Some(true) => "a key is saved",
+                                            Some(false) if !requires_key => {
+                                                "optional (not needed locally)"
+                                            }
+                                            Some(false) => "no key saved",
+                                        }
+                                    }))
+                                    .into_any_element(),
+                            )),
+                    )
                     .child(section("ABOUT"))
                     .child(div().text_xs().text_color(muted).child(format!(
                         "Tabula {} · settings in {}",

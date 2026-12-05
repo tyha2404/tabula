@@ -849,31 +849,32 @@ impl QueryBuilderPanel {
                     .gap_2()
                     .text_xs()
                     .child(
-                        Button::new(("qb-join-kind", i))
-                            .xsmall()
-                            .label(format!("{} JOIN ▾", kind_label(j.kind)))
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for kind in [
-                                    JoinKind::Inner,
-                                    JoinKind::Left,
-                                    JoinKind::Right,
-                                    JoinKind::Full,
-                                ] {
-                                    let w = w.clone();
-                                    menu = menu.item(PopupMenuItem::new(kind.as_sql()).on_click(
-                                        move |_, window, cx| {
-                                            w.update(cx, |this, cx| {
-                                                if let Some(j) = this.joins.get_mut(i) {
-                                                    j.kind = kind;
-                                                }
-                                                this.refresh_sql(window, cx);
-                                            })
-                                            .ok();
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
+                        crate::pick::menu_button(
+                            ("qb-join-kind", i),
+                            format!("{} JOIN", kind_label(j.kind)),
+                        )
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for kind in [
+                                JoinKind::Inner,
+                                JoinKind::Left,
+                                JoinKind::Right,
+                                JoinKind::Full,
+                            ] {
+                                let w = w.clone();
+                                menu = menu.item(PopupMenuItem::new(kind.as_sql()).on_click(
+                                    move |_, window, cx| {
+                                        w.update(cx, |this, cx| {
+                                            if let Some(j) = this.joins.get_mut(i) {
+                                                j.kind = kind;
+                                            }
+                                            this.refresh_sql(window, cx);
+                                        })
+                                        .ok();
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
                     )
                     .child(div().font_family("monospace").child(format!(
                         "{}.{} = {}.{}",
@@ -962,10 +963,8 @@ impl QueryBuilderPanel {
                     .items_center()
                     .child(
                         div().w(px(190.)).child(
-                            Button::new(("qb-col", i))
-                                .xsmall()
+                            crate::pick::menu_button(("qb-col", i), r.data.column.clone())
                                 .w_full()
-                                .label(format!("{} ▾", r.data.column))
                                 .dropdown_menu(move |mut menu, _, _| {
                                     menu = menu.scrollable(true).max_h(px(360.));
                                     let mut all = vec!["*".to_string()];
@@ -989,13 +988,11 @@ impl QueryBuilderPanel {
                                 }),
                         ),
                     )
-                    .child(div().w(px(110.)).child(Input::new(&r.alias).xsmall()))
+                    .child(div().w(px(110.)).child(Input::new(&r.alias).small()))
                     .child(
                         div().w(px(80.)).child(
-                            Button::new(("qb-agg", i))
-                                .xsmall()
+                            crate::pick::menu_button(("qb-agg", i), agg_label(r.data.aggregate))
                                 .w_full()
-                                .label(agg_label(r.data.aggregate))
                                 .dropdown_menu(move |mut menu, _, _| {
                                     let options = [
                                         None,
@@ -1025,10 +1022,8 @@ impl QueryBuilderPanel {
                     )
                     .child(
                         div().w(px(64.)).child(
-                            Button::new(("qb-sort", i))
-                                .xsmall()
+                            crate::pick::menu_button(("qb-sort", i), sort_label(r.data.sort))
                                 .w_full()
-                                .label(sort_label(r.data.sort))
                                 .dropdown_menu(move |mut menu, _, _| {
                                     for s in [None, Some(SortDir::Asc), Some(SortDir::Desc)] {
                                         let w = w3.clone();
@@ -1086,10 +1081,11 @@ impl QueryBuilderPanel {
             .child(
                 h_flex().child(
                     Button::new("qb-add-col")
-                        .xsmall()
+                        .small()
                         .icon(IconName::Plus)
                         .label("Add column")
                         .disabled(self.tables.is_empty())
+                        .dropdown_caret(true)
                         .dropdown_menu(move |mut menu, _, _| {
                             menu = menu.scrollable(true).max_h(px(360.));
                             for c in add_choices.clone() {
@@ -1147,39 +1143,45 @@ impl QueryBuilderPanel {
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(div().w(px(200.)).child(Input::new(left).xsmall()))
                         .child(
-                            Button::new(id(format!("qb-cond-col-{ikey}")))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::ChevronDown)
-                                .tooltip("Pick a column")
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    menu = menu.scrollable(true).max_h(px(360.));
-                                    for c in choices.clone() {
-                                        let (w, p, value) = (wl.clone(), pl.clone(), c.clone());
-                                        menu = menu.item(PopupMenuItem::new(c).on_click(
-                                            move |_, window, cx| {
-                                                let (p, value) = (p.clone(), value.clone());
-                                                w.update(cx, |this, cx| {
-                                                    this.set_condition_left(
-                                                        which, p, value, window, cx,
-                                                    )
-                                                })
-                                                .ok();
-                                            },
-                                        ));
-                                    }
-                                    menu
-                                }),
+                            div().w(px(200.)).child(
+                                Input::new(left).small().suffix(
+                                    Button::new(id(format!("qb-cond-col-{ikey}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::ChevronDown)
+                                        .tooltip("Pick a column")
+                                        .dropdown_menu(move |mut menu, _, _| {
+                                            menu = menu.scrollable(true).max_h(px(360.));
+                                            for c in choices.clone() {
+                                                let (w, p, value) =
+                                                    (wl.clone(), pl.clone(), c.clone());
+                                                menu = menu.item(PopupMenuItem::new(c).on_click(
+                                                    move |_, window, cx| {
+                                                        let (p, value) = (p.clone(), value.clone());
+                                                        w.update(cx, |this, cx| {
+                                                            this.set_condition_left(
+                                                                which, p, value, window, cx,
+                                                            )
+                                                        })
+                                                        .ok();
+                                                    },
+                                                ));
+                                            }
+                                            menu
+                                        }),
+                                ),
+                            ),
                         )
                         .child(
                             div().w(px(96.)).child(
-                                Button::new(id(format!("qb-cond-op-{ikey}")))
-                                    .xsmall()
-                                    .w_full()
-                                    .label(op.clone())
-                                    .dropdown_menu(move |mut menu, _, _| {
+                                crate::pick::menu_button(
+                                    id(format!("qb-cond-op-{ikey}")),
+                                    op.clone(),
+                                )
+                                .w_full()
+                                .dropdown_menu(
+                                    move |mut menu, _, _| {
                                         for o in OPERATORS {
                                             let (w, p) = (wo.clone(), po.clone());
                                             menu = menu.item(PopupMenuItem::new(*o).on_click(
@@ -1195,18 +1197,19 @@ impl QueryBuilderPanel {
                                             ));
                                         }
                                         menu
-                                    }),
+                                    },
+                                ),
                             ),
                         )
                         .when(op_takes_value(op), |el| {
-                            el.child(div().w(px(170.)).child(Input::new(right).xsmall()))
+                            el.child(div().w(px(170.)).child(Input::new(right).small()))
                         })
                         .child(remove)
                         .into_any_element()
                 }
                 CondUi::Raw(text) => h_flex()
                     .gap_1()
-                    .child(div().w(px(470.)).child(Input::new(text).xsmall()))
+                    .child(div().w(px(470.)).child(Input::new(text).small()))
                     .child(remove)
                     .into_any_element(),
                 CondUi::Group(g) => h_flex()
@@ -1233,7 +1236,7 @@ impl QueryBuilderPanel {
                     .items_center()
                     .child(
                         Button::new(id(format!("qb-op-{key}")))
-                            .xsmall()
+                            .small()
                             .label(format!(
                                 "Match {}",
                                 if op_label == "AND" {
@@ -1249,7 +1252,7 @@ impl QueryBuilderPanel {
                     )
                     .child(
                         Button::new(id(format!("qb-add-cond-{key}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Plus)
                             .label("Condition")
@@ -1259,7 +1262,7 @@ impl QueryBuilderPanel {
                     )
                     .child(
                         Button::new(id(format!("qb-add-group-{key}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Plus)
                             .label("Group")
@@ -1269,7 +1272,7 @@ impl QueryBuilderPanel {
                     )
                     .child(
                         Button::new(id(format!("qb-add-raw-{key}")))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Plus)
                             .label("SQL")
@@ -1415,7 +1418,13 @@ impl Render for QueryBuilderPanel {
                             })),
                     )
                     .child(div().text_xs().child("LIMIT"))
-                    .child(div().w(px(70.)).child(Input::new(&self.limit).small()))
+                    .child(crate::pick::field(
+                        "qb-limit-pick",
+                        &self.limit,
+                        70.,
+                        "Pick a row limit",
+                        crate::pick::fixed(crate::pick::LIMITS),
+                    ))
                     .child(
                         Button::new("qb-clear")
                             .small()
@@ -1506,7 +1515,7 @@ impl Render for QueryBuilderPanel {
                                     .child(div().flex_1())
                                     .child(
                                         Button::new("qb-parse")
-                                            .xsmall()
+                                            .small()
                                             .label("Parse")
                                             .tooltip("Rebuild the builder from this SQL")
                                             .on_click(cx.listener(|this, _, window, cx| {

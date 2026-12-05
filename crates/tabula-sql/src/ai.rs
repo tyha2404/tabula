@@ -37,6 +37,180 @@ pub fn build_schema_context(catalog: &Catalog, max_tables: usize) -> String {
     out
 }
 
+/// A foreign key, for the AI schema context (`schema.table.column` →
+/// `target_schema.target_table.target_column`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiForeignKey {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub target_column: String,
+}
+
+/// The schema description sent with a question, and how much of the
+/// database it covers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchemaContext {
+    pub text: String,
+    pub tables_sent: usize,
+    pub tables_total: usize,
+}
+
+/// Lowercase words of `text` (letters, digits, `_`), plus the parts of
+/// `snake_case` words.
+fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+    {
+        let word = word.to_lowercase();
+        if word.contains('_') {
+            out.extend(word.split('_').filter(|p| p.len() > 1).map(str::to_owned));
+        }
+        out.push(word);
+    }
+    out
+}
+
+/// Same word, ignoring a plural `s` / `es`.
+fn same_word(a: &str, b: &str) -> bool {
+    let stem = |w: &str| -> String {
+        if let Some(s) = w.strip_suffix("ies") {
+            format!("{s}y")
+        } else if let Some(s) = w
+            .strip_suffix("es")
+            .filter(|s| s.ends_with(['s', 'x', 'h']))
+        {
+            s.to_owned()
+        } else {
+            w.strip_suffix('s').unwrap_or(w).to_owned()
+        }
+    };
+    a == b || (a.len() > 2 && b.len() > 2 && stem(a) == stem(b))
+}
+
+/// Describe the tables of `schemas` (every loaded schema when empty) for an
+/// LLM prompt: columns with types, primary keys and foreign keys. Never row
+/// data.
+///
+/// When the database has more than `max_tables` tables, the ones whose
+/// names or columns appear in `hints` (the question and the recent
+/// conversation) come first, then their foreign-key neighbours; the rest
+/// fill the remaining room in catalog order.
+pub fn build_focused_schema_context(
+    catalog: &Catalog,
+    schemas: &[&str],
+    foreign_keys: &[AiForeignKey],
+    hints: &str,
+    max_tables: usize,
+) -> SchemaContext {
+    let tables: Vec<(&str, &crate::TableMeta)> = catalog
+        .schemas
+        .iter()
+        .filter(|s| schemas.is_empty() || schemas.contains(&s.name.as_str()))
+        .flat_map(|s| s.tables.iter().flatten().map(move |t| (s.name.as_str(), t)))
+        .collect();
+    let total = tables.len();
+    let chosen: Vec<usize> = if total <= max_tables {
+        (0..total).collect()
+    } else {
+        let hint_words = words(hints);
+        let mentions = |w: &str| hint_words.iter().any(|h| same_word(h, w));
+        let mut scores: Vec<i64> = tables
+            .iter()
+            .map(|(_, t)| {
+                let name = t.name.to_lowercase();
+                let mut score = 0;
+                if mentions(&name) {
+                    score += 10;
+                }
+                score += 4 * words(&name)
+                    .iter()
+                    .filter(|p| **p != name && mentions(p))
+                    .count() as i64;
+                score += t
+                    .columns
+                    .iter()
+                    .filter(|c| mentions(&c.name.to_lowercase()))
+                    .count()
+                    .min(5) as i64;
+                score
+            })
+            .collect();
+        // One hop along foreign keys from every relevant table.
+        let index = |schema: &str, table: &str| {
+            tables
+                .iter()
+                .position(|(s, t)| *s == schema && t.name == table)
+        };
+        let base = scores.clone();
+        for fk in foreign_keys {
+            let (Some(a), Some(b)) = (
+                index(&fk.schema, &fk.table),
+                index(&fk.target_schema, &fk.target_table),
+            ) else {
+                continue;
+            };
+            if base[a] > 0 {
+                scores[b] += 3;
+            }
+            if base[b] > 0 {
+                scores[a] += 3;
+            }
+        }
+        let mut order: Vec<usize> = (0..total).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(scores[i]));
+        order.truncate(max_tables);
+        order.sort_unstable();
+        order
+    };
+
+    let mut text = String::new();
+    for &i in &chosen {
+        let (schema, table) = tables[i];
+        let cols: Vec<String> = table
+            .columns
+            .iter()
+            .map(|c| {
+                let mut col = format!("{} {}", c.name, c.type_name);
+                if c.primary_key {
+                    col.push_str(" PK");
+                }
+                if let Some(fk) = foreign_keys
+                    .iter()
+                    .find(|fk| fk.schema == schema && fk.table == table.name && fk.column == c.name)
+                {
+                    col.push_str(&format!(
+                        " → {}.{}.{}",
+                        fk.target_schema, fk.target_table, fk.target_column
+                    ));
+                }
+                col
+            })
+            .collect();
+        text.push_str(&format!(
+            "{schema}.{}{} ({})\n",
+            table.name,
+            if table.view { " [view]" } else { "" },
+            cols.join(", ")
+        ));
+    }
+    if chosen.len() < total {
+        text.push_str(&format!(
+            "({} more tables not shown; ask the user for their names if needed)\n",
+            total - chosen.len()
+        ));
+    }
+    SchemaContext {
+        text,
+        tables_sent: chosen.len(),
+        tables_total: total,
+    }
+}
+
 /// Validate AI-generated SQL using the S9 fault-tolerant parser and `analyze`.
 ///
 /// The script is split into statements and every one of them is checked: it is
@@ -174,6 +348,100 @@ mod tests {
 
         let dangerous = validate_generated_sql("DROP TABLE users", Dialect::Postgres);
         assert!(!dangerous.is_safe_to_preview);
+    }
+
+    fn table(name: &str, cols: &[&str]) -> TableMeta {
+        TableMeta {
+            name: name.into(),
+            view: false,
+            columns: cols
+                .iter()
+                .map(|c| ColumnMeta {
+                    name: (*c).into(),
+                    type_name: "int".into(),
+                    nullable: true,
+                    primary_key: *c == "id",
+                })
+                .collect(),
+        }
+    }
+
+    fn shop() -> Catalog {
+        Catalog {
+            default_schema: Some("public".into()),
+            schemas: vec![
+                SchemaMeta {
+                    name: "public".into(),
+                    tables: Some(vec![
+                        table("audit_log", &["id", "at"]),
+                        table("customers", &["id", "name"]),
+                        table("orders", &["id", "customer_id", "total"]),
+                        table("settings", &["id", "key"]),
+                        table("sessions", &["id", "token"]),
+                    ]),
+                },
+                SchemaMeta {
+                    name: "billing".into(),
+                    tables: Some(vec![table("invoices", &["id", "order_id"])]),
+                },
+                SchemaMeta {
+                    name: "not_loaded".into(),
+                    tables: None,
+                },
+            ],
+        }
+    }
+
+    fn fk(table: &str, column: &str, target: &str) -> AiForeignKey {
+        AiForeignKey {
+            schema: "public".into(),
+            table: table.into(),
+            column: column.into(),
+            target_schema: "public".into(),
+            target_table: target.into(),
+            target_column: "id".into(),
+        }
+    }
+
+    #[test]
+    fn focused_context_sends_everything_when_it_fits() {
+        let fks = [fk("orders", "customer_id", "customers")];
+        let ctx = build_focused_schema_context(&shop(), &[], &fks, "", 50);
+        assert_eq!((ctx.tables_sent, ctx.tables_total), (6, 6));
+        assert!(ctx.text.contains(
+            "public.orders (id int PK, customer_id int → public.customers.id, total int)"
+        ));
+        assert!(ctx.text.contains("billing.invoices"));
+        assert!(!ctx.text.contains("more tables"));
+    }
+
+    #[test]
+    fn focused_context_is_limited_to_the_schemas_in_scope() {
+        let ctx = build_focused_schema_context(&shop(), &["billing"], &[], "", 50);
+        assert_eq!((ctx.tables_sent, ctx.tables_total), (1, 1));
+        assert!(ctx.text.starts_with("billing.invoices"));
+    }
+
+    #[test]
+    fn focused_context_prefers_mentioned_tables_and_their_neighbours() {
+        let fks = [fk("orders", "customer_id", "customers")];
+        // "order" (singular) still matches `orders`; `customers` comes in
+        // through the foreign key.
+        let ctx =
+            build_focused_schema_context(&shop(), &["public"], &fks, "total of each order", 2);
+        assert_eq!((ctx.tables_sent, ctx.tables_total), (2, 5));
+        assert!(ctx.text.contains("public.orders"));
+        assert!(ctx.text.contains("public.customers"));
+        assert!(!ctx.text.contains("audit_log"));
+        assert!(ctx.text.contains("3 more tables not shown"));
+    }
+
+    #[test]
+    fn plural_forms_match() {
+        assert!(same_word("category", "categories"));
+        assert!(same_word("box", "boxes"));
+        assert!(same_word("order", "orders"));
+        assert!(!same_word("id", "is"));
     }
 
     #[test]

@@ -28,6 +28,15 @@ pub trait Connection: Send + Sync {
     /// Cheap round-trip to check the connection is alive.
     async fn ping(&self) -> Result<()>;
 
+    /// Whether the connection is known to be gone (the server closed it,
+    /// e.g. after `idle_in_transaction_session_timeout`, or the tunnel
+    /// dropped). Passive: sends nothing, so polling it does not reset the
+    /// server's idle timers the way [`Connection::ping`] would. `false` when
+    /// the driver cannot tell without a round-trip.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// Run a single statement and stream its result.
     ///
     /// The stream yields [`QueryEvent::Columns`] first, then zero or more
@@ -97,7 +106,17 @@ pub trait Connection: Send + Sync {
 
 #[async_trait]
 pub trait CancelHandle: Send + Sync {
+    /// Ask the server to stop the running statement; the session survives.
     async fn cancel(&self) -> Result<()>;
+
+    /// End the whole server session from a second connection (for when a
+    /// cancel did not get through, or the client gave up on the socket), so
+    /// no orphaned query keeps running and holding locks on the server.
+    async fn terminate(&self) -> Result<()> {
+        Err(crate::Error::Unsupported(
+            "Ending the server session is not supported by this driver".to_string(),
+        ))
+    }
 }
 
 pub type QueryStream = BoxStream<'static, Result<QueryEvent>>;

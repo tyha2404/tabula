@@ -1252,6 +1252,50 @@ mod tests {
     }
 
     #[test]
+    fn same_table_name_in_two_schemas() {
+        // `billing.users` has other columns than `public.users`.
+        let mut cat = catalog();
+        let billing = cat
+            .schemas
+            .iter_mut()
+            .find(|s| s.name == "billing")
+            .unwrap();
+        billing.tables.as_mut().unwrap().push(TableMeta {
+            name: "users".into(),
+            view: false,
+            columns: vec![ColumnMeta {
+                name: "account_no".into(),
+                type_name: "text".into(),
+                nullable: false,
+                primary_key: true,
+            }],
+        });
+        let at = |sql_with_cursor: &str| {
+            let offset = sql_with_cursor.find('|').unwrap();
+            complete(
+                &sql_with_cursor.replace('|', ""),
+                offset,
+                Dialect::Postgres,
+                &cat,
+            )
+        };
+        assert_eq!(
+            labels(&at("SELECT u.| FROM billing.users u"), ItemKind::Column),
+            ["account_no"]
+        );
+        // Unqualified: the default schema wins.
+        let cols = labels(&at("SELECT u.| FROM users u"), ItemKind::Column);
+        assert!(cols.contains(&"email".to_string()) && !cols.contains(&"account_no".to_string()));
+        // Both in one query keep their own columns.
+        let c = at("SELECT | FROM users p JOIN billing.users b ON true");
+        let cols = labels(&c, ItemKind::Column);
+        assert!(cols.contains(&"email".to_string()) && cols.contains(&"account_no".to_string()));
+        assert!(
+            matches!(cat.find_table(Some("billing"), "users"), Lookup::Found(t) if t.columns[0].name == "account_no")
+        );
+    }
+
+    #[test]
     fn reports_schemas_that_are_not_loaded() {
         let c = at("SELECT * FROM audit.|");
         assert!(c.items.is_empty());

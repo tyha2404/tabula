@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tabula — Fast, Native Database IDE in Rust</title>
   <meta name="description" content="A fast, native database IDE written 100% in Rust (GPUI) for PostgreSQL, MySQL/MariaDB, and SQLite. Production safety, streaming result grid, inline editing, SSH tunnels, and AI assistant." />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect x='16' y='16' width='224' height='224' rx='48' fill='%231e293b'/%3E%3Crect x='52' y='60' width='152' height='136' rx='14' fill='%23ffffff'/%3E%3Cpath d='M66 60 H190 A14 14 0 0 1 204 74 V94 H52 V74 A14 14 0 0 1 66 60 Z' fill='%23cbd5e1'/%3E%3Crect x='101' y='94' width='6' height='102' fill='%231e293b'/%3E%3Crect x='149' y='94' width='6' height='102' fill='%231e293b'/%3E%3Crect x='52' y='125' width='152' height='6' fill='%231e293b'/%3E%3Crect x='52' y='159' width='152' height='6' fill='%231e293b'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256' width='256' height='256'%3E %3Crect x='16' y='16' width='224' height='224' rx='52' fill='%2318181b'/%3E %3Crect x='52' y='60' width='152' height='136' rx='16' fill='none' stroke='%2352525b' stroke-width='10'/%3E %3Cpath d='M52 104h152M104 60v136M156 60v136' stroke='%2352525b' stroke-width='10'/%3E %3Cpath d='M146 36 82 140h44l-16 80 66-108h-46Z' fill='%23facc15' stroke='%2318181b' stroke-width='12' stroke-linejoin='round' paint-order='stroke'/%3E %3C/svg%3E" />
   <style>
     :root {
       --bg: #0b0f17;
@@ -341,13 +341,10 @@
     <div class="container nav">
       <a class="brand" href="#">
         <svg width="28" height="28" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
-          <rect x="16" y="16" width="224" height="224" rx="48" fill="#1e293b"/>
-          <rect x="52" y="60" width="152" height="136" rx="14" fill="#ffffff"/>
-          <path d="M66 60 H190 A14 14 0 0 1 204 74 V94 H52 V74 A14 14 0 0 1 66 60 Z" fill="#cbd5e1"/>
-          <rect x="101" y="94" width="6" height="102" fill="#1e293b"/>
-          <rect x="149" y="94" width="6" height="102" fill="#1e293b"/>
-          <rect x="52" y="125" width="152" height="6" fill="#1e293b"/>
-          <rect x="52" y="159" width="152" height="6" fill="#1e293b"/>
+          <rect x="16" y="16" width="224" height="224" rx="52" fill="#18181b"/>
+          <rect x="52" y="60" width="152" height="136" rx="16" fill="none" stroke="#52525b" stroke-width="10"/>
+          <path d="M52 104h152M104 60v136M156 60v136" stroke="#52525b" stroke-width="10"/>
+          <path d="M146 36 82 140h44l-16 80 66-108h-46Z" fill="#facc15" stroke="#18181b" stroke-width="12" stroke-linejoin="round" paint-order="stroke"/>
         </svg>
         <span>Tabula</span>
       </a>
@@ -381,7 +378,7 @@
           <button class="tab-btn" data-os="cargo">Cargo</button>
         </div>
         <div class="install-body">
-          <code class="install-cmd" id="install-cmd">curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/main/scripts/install.sh | sh</code>
+          <code class="install-cmd" id="install-cmd">curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/master/scripts/install.sh | sh</code>
           <button class="copy-btn" id="copy-btn">Copy</button>
         </div>
         <div class="install-note" id="install-note">
@@ -486,7 +483,7 @@
   <script>
     const commands = {
       macos: {
-        cmd: "curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/main/scripts/install.sh | sh",
+        cmd: "curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/master/scripts/install.sh | sh",
         note: "Installs the Universal macOS app or Linux portable bundle. No Java or Electron runtime required."
       },
       brew: {

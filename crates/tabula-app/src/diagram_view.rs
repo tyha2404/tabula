@@ -15,6 +15,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
@@ -49,6 +50,9 @@ enum Drag {
 
 pub struct DiagramPanel {
     ctx: ToolContext,
+    /// Database drawn (PostgreSQL; `None` is the connection's default).
+    database: Option<String>,
+    db_select: Entity<SelectState<Vec<Choice<Option<String>>>>>,
     schema_select: Entity<SelectState<Vec<Choice<String>>>>,
     schemas: Vec<String>,
     filter: Entity<InputState>,
@@ -76,12 +80,44 @@ pub struct DiagramPanel {
 impl EventEmitter<ToolEvent> for DiagramPanel {}
 
 impl DiagramPanel {
-    pub fn new(ctx: ToolContext, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        ctx: ToolContext,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let schema_select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        // PostgreSQL databases are separate catalogs: pick which one to draw.
+        // (MySQL databases are the schemas listed by the schema picker.)
+        let (names, default) = {
+            let d = ctx.databases.read(cx);
+            (d.names().to_vec(), d.default_name().map(str::to_owned))
+        };
+        let shown = database.clone().or(default.clone());
+        let db_items: Vec<Choice<Option<String>>> = names
+            .iter()
+            .map(|n| {
+                let value = (Some(n) != default.as_ref()).then(|| n.clone());
+                Choice::new(value, n.clone())
+            })
+            .collect();
+        let db_ix = names.iter().position(|n| Some(n) == shown.as_ref());
+        let db_select =
+            cx.new(|cx| SelectState::new(db_items, db_ix.map(IndexPath::new), window, cx));
         let filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("tables: all, or e.g. orders, s11_*")
         });
         let subscriptions = vec![
+            cx.subscribe_in(
+                &db_select,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice<Option<String>>>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(db)) = event {
+                        this.database = db.clone();
+                        this.load_schemas(window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &schema_select,
                 window,
@@ -103,6 +139,8 @@ impl DiagramPanel {
         ];
         let mut this = Self {
             ctx,
+            database,
+            db_select,
             schema_select,
             schemas: Vec::new(),
             filter,
@@ -126,6 +164,11 @@ impl DiagramPanel {
         this
     }
 
+    /// PostgreSQL with several databases: the toolbar picks one.
+    fn picks_database(&self, cx: &App) -> bool {
+        self.ctx.kind() == DriverKind::Postgres && self.ctx.databases.read(cx).names().len() > 1
+    }
+
     fn schema(&self, cx: &App) -> Option<String> {
         self.schema_select.read(cx).selected_value().cloned()
     }
@@ -133,12 +176,17 @@ impl DiagramPanel {
     /// List the schemas (MySQL: databases), select the current one and load it.
     fn load_schemas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let meta = self.ctx.databases.read(cx).default_metadata();
-        let preferred = meta.read(cx).catalog().default_schema.clone();
+        // The cached current schema belongs to the default database.
+        let preferred = match self.database {
+            None => meta.read(cx).catalog().default_schema.clone(),
+            Some(_) => None,
+        };
         let ctx = self.ctx.clone();
+        let database = self.database.clone();
         self.loading = true;
         self.status = "Reading schemas…".into();
         let task = crate::runtime::run(async move {
-            let conn = ctx.open(None).await?;
+            let conn = ctx.open(database).await?;
             let schemas = conn.list_schemas().await?;
             let current = match conn.kind() {
                 DriverKind::Postgres => current_value(&*conn, "SELECT current_schema()").await,
@@ -187,13 +235,14 @@ impl DiagramPanel {
         };
         let filter = self.filter.read(cx).value().trim().to_string();
         let ctx = self.ctx.clone();
+        let database = self.database.clone();
         self.loading = true;
         self.error = None;
         self.status = format!("Reading {schema}…");
         cx.notify();
         let started = Instant::now();
         let task = crate::runtime::run(async move {
-            let conn = ctx.open(None).await?;
+            let conn = ctx.open(database).await?;
             tabula_introspect::introspect_schema(&*conn, &schema).await
         });
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -611,7 +660,7 @@ fn path_dialog(
                 v_flex()
                     .gap_2()
                     .child(div().text_xs().child("File path"))
-                    .child(Input::new(&field)),
+                    .child(Input::new(&field).small()),
             )
             .footer(
                 h_flex().w_full().justify_end().child(
@@ -1007,8 +1056,24 @@ impl Render for DiagramPanel {
                     .border_color(theme.border)
                     .flex_wrap()
                     .child(div().text_sm().font_semibold().child("ER Diagram"))
+                    .when(self.picks_database(cx), |this| {
+                        this.child(
+                            div()
+                                .w(px(170.))
+                                .child(Select::new(&self.db_select).small().placeholder("Database")),
+                        )
+                    })
                     .child(div().w(px(170.)).child(Select::new(&self.schema_select).small()))
-                    .child(div().w(px(220.)).child(Input::new(&self.filter).small()))
+                    .child(div().w(px(260.)).child(match self.schema(cx) {
+                        // Tick tables to draw just those; patterns like s11_* still work.
+                        Some(schema) => crate::pick::input_multi(
+                            "er-tables-pick",
+                            &self.filter,
+                            "Pick the tables to draw",
+                            crate::pick::tables_of(&self.ctx, self.database.clone(), schema),
+                        ),
+                        None => Input::new(&self.filter).small(),
+                    }))
                     .child(
                         Button::new("er-load")
                             .small()
@@ -1071,27 +1136,30 @@ impl Render for DiagramPanel {
                             })),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Button::new("er-export-svg")
+                    .child({
+                        // File actions share one menu, so the toolbar fits on one line.
+                        let view = cx.entity().downgrade();
+                        let loading = self.loading;
+                        Button::new("er-file-menu")
                             .small()
-                            .label("Export SVG")
-                            .disabled(!has)
-                            .on_click(cx.listener(|this, _, window, cx| this.export_svg(window, cx))),
-                    )
-                    .child(
-                        Button::new("er-save-layout")
-                            .small()
-                            .label("Save layout")
-                            .disabled(!has)
-                            .on_click(cx.listener(|this, _, window, cx| this.save_layout(window, cx))),
-                    )
-                    .child(
-                        Button::new("er-open-layout")
-                            .small()
-                            .label("Open layout")
-                            .disabled(self.loading)
-                            .on_click(cx.listener(|this, _, window, cx| this.open_layout(window, cx))),
-                    ),
+                            .icon(IconName::Download)
+                            .label("File")
+                            .dropdown_menu(move |menu, _, _| {
+                                let item = |label: &'static str,
+                                            enabled: bool,
+                                            run: fn(&mut DiagramPanel, &mut Window, &mut Context<DiagramPanel>)| {
+                                    let view = view.clone();
+                                    PopupMenuItem::new(label).disabled(!enabled).on_click(
+                                        move |_, window, cx| {
+                                            view.update(cx, |v, cx| run(v, window, cx)).ok();
+                                        },
+                                    )
+                                };
+                                menu.item(item("Export SVG…", has, DiagramPanel::export_svg))
+                                    .item(item("Save layout…", has, DiagramPanel::save_layout))
+                                    .item(item("Open layout…", !loading, DiagramPanel::open_layout))
+                            })
+                    }                    ),
             )
             .child(
                 h_flex()

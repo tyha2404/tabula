@@ -62,7 +62,7 @@ async fn decodes_common_types() {
     );
     assert_eq!(row[8], Value::Bytes(vec![0xde, 0xad]));
     assert_eq!(row[9], Value::Text("1 day 02:00:00".into()));
-    assert_eq!(row[10], Value::Unsupported("_int4".into()));
+    assert_eq!(row[10], Value::Text("{1,2}".into()));
 
     assert!(matches!(
         events.last(),
@@ -326,7 +326,7 @@ async fn params_take_the_type_the_server_infers() {
         Value::Text("00000000-0000-0000-0000-000000000001".into())
     );
     assert_eq!(row[4], Value::Decimal("24691357802469135780.50".into()));
-    assert_eq!(row[5], Value::Unsupported("_int4".into()));
+    assert_eq!(row[5], Value::Text("{1,2,3}".into()));
     assert_eq!(row[6], Value::Bytes(vec![0xde, 0xad, 0x5c]));
     assert_eq!(row[7], Value::Bool(true));
 
@@ -438,4 +438,224 @@ async fn explain_plans_and_analyze_never_writes() {
     run(&*conn, &format!("DROP TABLE {e1}, {e2}"), 10)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn arrays_decode_to_literals_that_bind_back() {
+    let Some(conn) = connect().await else { return };
+    let got = rows(
+        &run(
+            &*conn,
+            r#"SELECT ARRAY['a b', NULL, 'x"y', 'null']::text[],
+                      '{{1,2},{3,4}}'::int4[],
+                      '{}'::text[],
+                      ARRAY['{"k":1}'::jsonb]"#,
+            100,
+        )
+        .await
+        .unwrap(),
+    );
+    let row = &got[0];
+    assert_eq!(row[0], Value::Text(r#"{"a b",NULL,"x\"y","null"}"#.into()));
+    assert_eq!(row[1], Value::Text("{{1,2},{3,4}}".into()));
+    assert_eq!(row[2], Value::Text("{}".into()));
+    assert_eq!(row[3], Value::Text(r#"{"{\"k\": 1}"}"#.into()));
+
+    // The literal reads back as the same array.
+    let back = rows(
+        &run_params(
+            &*conn,
+            r#"SELECT $1::text[] = ARRAY['a b', NULL, 'x"y', 'null']::text[] IS NOT FALSE,
+                      $2::int4[] = '{{1,2},{3,4}}'::int4[]"#,
+            &[row[0].clone(), row[1].clone()],
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(back[0], vec![Value::Bool(true), Value::Bool(true)]);
+}
+
+#[tokio::test]
+async fn json_and_array_filters_run_on_the_server() {
+    use tabula_sql::{ColumnFilterSpec, Dialect, FilterOp, build_table_query};
+    let Some(conn) = connect().await else { return };
+    run(
+        &*conn,
+        "CREATE TEMP TABLE jf (id int, doc jsonb, j json, tags text[], nums int[])",
+        10,
+    )
+    .await
+    .unwrap();
+    run(
+        &*conn,
+        r#"INSERT INTO jf VALUES
+             (1, '{"a":{"b":[1,2]},"k":"v"}', '[1,"x"]', '{red,"dark blue"}', '{{1,2},{3,4}}'),
+             (2, '{"k":"w"}', '{"z":1}', '{}', '{5}')"#,
+        10,
+    )
+    .await
+    .unwrap();
+    let ids = |column: &str, op: FilterOp, value: &str| {
+        let sql = build_table_query(
+            Dialect::Postgres,
+            None,
+            "jf",
+            &[ColumnFilterSpec {
+                column: column.into(),
+                op,
+                value: value.into(),
+            }],
+            None,
+            None,
+            None,
+        );
+        let conn = conn.clone();
+        async move {
+            rows(&run(&*conn, &sql, 10).await.unwrap())
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        ids("doc", FilterOp::JsonPath, "a.b.1").await,
+        [Value::Int(1)]
+    );
+    assert_eq!(
+        ids("doc", FilterOp::JsonPath, "k = w").await,
+        [Value::Int(2)]
+    );
+    assert_eq!(ids("j", FilterOp::JsonPath, "z").await, [Value::Int(2)]);
+    assert_eq!(
+        ids("tags", FilterOp::HasItem, "dark blue").await,
+        [Value::Int(1)]
+    );
+    assert_eq!(ids("nums", FilterOp::HasItem, "4").await, [Value::Int(1)]);
+    assert_eq!(ids("j", FilterOp::HasItem, "x").await, [Value::Int(1)]);
+}
+
+fn production_config() -> Option<ConnectionConfig> {
+    let url = std::env::var(URL_VAR).ok()?;
+    let mut config = ConnectionConfig::from_url(&url).unwrap();
+    config.environment = tabula_core::Environment::Production;
+    Some(config)
+}
+
+#[tokio::test]
+async fn production_sessions_get_lock_and_idle_timeouts() {
+    let Some(config) = production_config() else {
+        return;
+    };
+    let conn = common::connect(&config).await.unwrap();
+    let show = |name: &'static str| {
+        let conn = conn.clone();
+        async move {
+            let events = run(&*conn, &format!("SHOW {name}"), 10).await.unwrap();
+            rows(&events)[0][0].display().into_owned()
+        }
+    };
+    assert_eq!(show("lock_timeout").await, "10s");
+    assert_eq!(show("idle_in_transaction_session_timeout").await, "15min");
+    assert_eq!(show("statement_timeout").await, "0");
+}
+
+#[tokio::test]
+async fn statement_timeout_is_reported_as_an_error_not_a_cancel() {
+    let Some(mut config) = config_with(SslMode::Disable) else {
+        return;
+    };
+    config
+        .options
+        .insert(tabula_core::OPT_STATEMENT_TIMEOUT.into(), "1".into());
+    let conn = common::connect(&config).await.unwrap();
+    let result = run(&*conn, "SELECT pg_sleep(5)", 10).await;
+    match result {
+        Err(Error::Query(q)) => assert!(q.message.contains("timeout"), "{q:?}"),
+        other => panic!("expected a timeout error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn terminate_ends_the_session_and_its_query() {
+    let Some(conn) = connect().await else { return };
+    let cancel = conn.cancel_handle();
+    let query = tokio::spawn({
+        let conn = conn.clone();
+        async move { run(&*conn, "SELECT pg_sleep(30)", 10).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.terminate().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), query)
+        .await
+        .expect("query should end soon after terminate")
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert!(conn.ping().await.is_err(), "the session should be gone");
+}
+
+#[tokio::test]
+async fn blocking_pairs_show_who_waits_for_whom() {
+    let Some(holder) = connect().await else {
+        return;
+    };
+    let waiter = connect().await.unwrap();
+    run(
+        &*holder,
+        "CREATE TABLE IF NOT EXISTS tabula_lock_probe (id int)",
+        10,
+    )
+    .await
+    .unwrap();
+    let pid = |c: std::sync::Arc<dyn Connection>| async move {
+        let events = run(&*c, "SELECT pg_backend_pid()::text", 10).await.unwrap();
+        rows(&events)[0][0].display().into_owned()
+    };
+    let (holder_pid, waiter_pid) = (pid(holder.clone()).await, pid(waiter.clone()).await);
+    run(&*holder, "BEGIN", 10).await.unwrap();
+    run(&*holder, "LOCK TABLE tabula_lock_probe", 10)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn({
+        let waiter = waiter.clone();
+        async move { run(&*waiter, "SELECT * FROM tabula_lock_probe", 10).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let observer = connect().await.unwrap();
+    let sql = tabula_drivers::admin::blocking_pairs_sql(tabula_core::DriverKind::Postgres).unwrap();
+    let pairs: Vec<(String, String)> = rows(&run(&*observer, sql, 100).await.unwrap())
+        .into_iter()
+        .map(|r| (r[0].display().into_owned(), r[1].display().into_owned()))
+        .collect();
+    assert!(
+        pairs.contains(&(waiter_pid, holder_pid)),
+        "{pairs:?} should show the waiter blocked by the holder"
+    );
+    run(&*holder, "ROLLBACK", 10).await.unwrap();
+    waiting.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn idle_transaction_kill_is_seen_without_a_round_trip() {
+    let Some(mut config) = config_with(SslMode::Disable) else {
+        return;
+    };
+    config.options.insert(
+        tabula_core::OPT_IDLE_IN_TRANSACTION_TIMEOUT.into(),
+        "1".into(),
+    );
+    let conn = common::connect(&config).await.unwrap();
+    run(&*conn, "BEGIN", 10).await.unwrap();
+    assert!(!conn.is_closed());
+    // The server ends the session after 1 s idle in the transaction; the
+    // client notices from the closed socket alone (is_closed sends nothing).
+    let mut closed = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if conn.is_closed() {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "the killed session was not noticed");
 }

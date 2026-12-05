@@ -484,7 +484,13 @@ impl Render for DataComparePanel {
                             .child(div().w(px(56.)))
                             .child(div().w(px(240.)).child(Input::new(&self.keys).small()))
                             .child(div().text_sm().child("Detail cap"))
-                            .child(div().w(px(90.)).child(Input::new(&self.cap).small()))
+                            .child(crate::pick::field(
+                                "dc-cap-pick",
+                                &self.cap,
+                                90.,
+                                "Most differing rows listed in detail",
+                                crate::pick::fixed(&["1000", "10000", "100000", "1000000"]),
+                            ))
                             .child(
                                 Button::new("dc-compare")
                                     .small()

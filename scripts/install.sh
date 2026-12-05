@@ -17,7 +17,11 @@ if [ "$VERSION" = "latest" ]; then
   TAG="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" 2>/dev/null | sed 's#.*/##' || true)"
   case "$TAG" in
     v*) VERSION="$TAG" ;;
-    *) VERSION="v0.1.0" ;;
+    *)
+      echo "tabula: no release published yet at https://github.com/$REPO/releases." >&2
+      echo "Build from source instead: cargo install --git https://github.com/$REPO tabula-app" >&2
+      exit 1
+      ;;
   esac
 fi
 VER="${VERSION#v}"

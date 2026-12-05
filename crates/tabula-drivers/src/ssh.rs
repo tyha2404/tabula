@@ -396,8 +396,14 @@ impl Connection for Tunneled {
         self.inner.ping().await
     }
 
+    fn is_closed(&self) -> bool {
+        self._tunnel.is_closed() || self.inner.is_closed()
+    }
+
     async fn execute(&self, sql: &str, batch_size: usize) -> Result<QueryStream> {
-        self.inner.execute(sql, batch_size).await
+        self.check_tunnel()?;
+        let stream = self.inner.execute(sql, batch_size).await?;
+        Ok(watch_tunnel(stream, self._tunnel.clone()))
     }
 
     async fn execute_with_params(
@@ -406,9 +412,12 @@ impl Connection for Tunneled {
         params: &[Value],
         batch_size: usize,
     ) -> Result<QueryStream> {
-        self.inner
+        self.check_tunnel()?;
+        let stream = self
+            .inner
             .execute_with_params(sql, params, batch_size)
-            .await
+            .await?;
+        Ok(watch_tunnel(stream, self._tunnel.clone()))
     }
 
     fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
@@ -450,6 +459,76 @@ impl Connection for Tunneled {
     fn quote_ident(&self, ident: &str) -> String {
         self.inner.quote_ident(ident)
     }
+}
+
+impl Tunneled {
+    fn check_tunnel(&self) -> Result<()> {
+        if self._tunnel.is_closed() {
+            return Err(tunnel_lost(&self._tunnel));
+        }
+        Ok(())
+    }
+}
+
+fn tunnel_lost(tunnel: &Tunnel) -> Error {
+    Error::Connect(format!(
+        "the SSH tunnel through {} closed; reconnect to continue",
+        tunnel.ssh_target()
+    ))
+}
+
+/// How often a running statement checks that its tunnel is still up.
+const TUNNEL_CHECK: Duration = Duration::from_secs(2);
+
+/// End `stream` with an error as soon as the tunnel closes, so a statement
+/// waiting on a dead tunnel fails promptly instead of waiting forever.
+///
+/// The stream is polled by whoever reads the results (the UI executor, not
+/// Tokio), so the periodic check runs as a task on the Tokio runtime the
+/// statement was started from and reports through a runtime-agnostic
+/// channel. Without a runtime the stream is passed through unwatched.
+fn watch_tunnel(stream: QueryStream, tunnel: Arc<Tunnel>) -> QueryStream {
+    use futures::StreamExt;
+    use futures::channel::oneshot;
+    use futures::future::{Either, select};
+
+    let closed = tokio::runtime::Handle::try_current().ok().map(|handle| {
+        let (tx, rx) = oneshot::channel::<()>();
+        let watched = tunnel.clone();
+        handle.spawn(async move {
+            loop {
+                // The stream was dropped: nobody is waiting any more.
+                if tx.is_canceled() {
+                    return;
+                }
+                if watched.is_closed() {
+                    let _ = tx.send(());
+                    return;
+                }
+                tokio::time::sleep(TUNNEL_CHECK).await;
+            }
+        });
+        rx
+    });
+
+    futures::stream::unfold(Some((stream, tunnel, closed)), |state| async move {
+        let (mut stream, tunnel, mut closed) = state?;
+        let Some(rx) = closed.as_mut() else {
+            let item = stream.next().await?;
+            return Some((item, Some((stream, tunnel, None))));
+        };
+        match select(stream.next(), rx).await {
+            Either::Left((Some(item), _)) => Some((item, Some((stream, tunnel, closed)))),
+            Either::Left((None, _)) => None,
+            Either::Right((Ok(()), _)) => Some((Err(tunnel_lost(&tunnel)), None)),
+            // The watcher task is gone (runtime shutting down): keep reading.
+            Either::Right((Err(_), _)) => {
+                let item = stream.next().await?;
+                Some((item, Some((stream, tunnel, None))))
+            }
+        }
+    })
+    .boxed()
 }
 
 /// Point `config` at the local end of `tunnel`.

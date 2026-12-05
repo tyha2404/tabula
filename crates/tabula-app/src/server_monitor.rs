@@ -19,8 +19,8 @@ use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::notification::Notification;
 use tabula_core::{Connection, DriverKind, QueryEvent, Value};
 use tabula_drivers::admin::{
-    ProcessInfo, build_backup_command, kill_connection_sql, kill_query_sql, list_processes_sql,
-    parse_process_id,
+    BlockingRow, ProcessInfo, blocking_pairs_sql, blocking_tree, build_backup_command,
+    kill_connection_sql, kill_query_sql, list_processes_sql, parse_process_id,
 };
 
 use crate::tools::{ToolContext, ToolEvent};
@@ -28,6 +28,12 @@ use crate::tools::{ToolContext, ToolEvent};
 pub struct ServerMonitorPanel {
     ctx: ToolContext,
     processes: Vec<ProcessInfo>,
+    /// `processes` ordered as a blocking tree.
+    tree: Vec<BlockingRow>,
+    /// Show only sessions that block or wait.
+    only_blocking: bool,
+    /// Why lock waits cannot be shown (missing privileges), if so.
+    blocking_note: Option<String>,
     loading: bool,
     error: Option<String>,
     /// Session reused for listing and killing (opened on first use).
@@ -47,6 +53,9 @@ impl ServerMonitorPanel {
         let mut this = Self {
             ctx,
             processes: Vec::new(),
+            tree: Vec::new(),
+            only_blocking: false,
+            blocking_note: None,
             loading: false,
             error: None,
             session: None,
@@ -95,7 +104,25 @@ impl ServerMonitorPanel {
                     QueryEvent::Done { .. } => {}
                 }
             }
-            Ok((conn, rows_out))
+            // Who waits for whom. Optional: it needs `sys` / privileges on
+            // MySQL, so a failure just means no tree.
+            let mut pairs = Vec::new();
+            let mut note = None;
+            if let Some(sql) = blocking_pairs_sql(kind) {
+                match collect_pairs(conn.as_ref(), sql).await {
+                    Ok(p) => pairs = p,
+                    Err(e) => {
+                        tracing::info!("blocking pairs: {e}");
+                        note = Some(
+                            "Lock waits cannot be shown, and without the PROCESS privilege only \
+                             this user's own sessions are listed: grant PROCESS and SELECT on the \
+                             sys / performance_schema lock views to see every session."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            Ok((conn, rows_out, pairs, note))
         });
 
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -104,8 +131,10 @@ impl ServerMonitorPanel {
                 this.loading = false;
                 this._task = None;
                 match result {
-                    Ok((conn, list)) => {
+                    Ok((conn, list, pairs, note)) => {
                         this.session = Some(conn);
+                        this.blocking_note = note;
+                        this.tree = blocking_tree(&list, &pairs);
                         this.processes = list;
                         this.error = None;
                     }
@@ -303,12 +332,46 @@ fn row_to_process(cols: &[String], row: &[Value], kind: DriverKind) -> ProcessIn
     }
 }
 
+/// Rows of a two-column `(waiting, blocking)` query.
+async fn collect_pairs(
+    conn: &dyn Connection,
+    sql: &str,
+) -> tabula_core::Result<Vec<(String, String)>> {
+    let mut stream = conn.execute(sql, 500).await?;
+    let mut out = Vec::new();
+    while let Some(ev) = stream.next().await {
+        if let QueryEvent::Rows(rows) = ev? {
+            for row in rows {
+                if let [w, b, ..] = row.as_slice()
+                    && !matches!(w, Value::Null)
+                    && !matches!(b, Value::Null)
+                {
+                    out.push((w.display().trim().to_owned(), b.display().trim().to_owned()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Render for ServerMonitorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let kind = self.ctx.kind();
         let can_kill = kind != DriverKind::Sqlite;
         let count = self.processes.len();
+        let waiting = self
+            .tree
+            .iter()
+            .filter(|r| !r.blocked_by.is_empty())
+            .count();
+        let only_blocking = self.only_blocking;
+        let rows: Vec<BlockingRow> = self
+            .tree
+            .iter()
+            .filter(|r| !only_blocking || r.blocking_count > 0 || !r.blocked_by.is_empty())
+            .cloned()
+            .collect();
 
         v_flex()
             .size_full()
@@ -348,10 +411,30 @@ impl Render for ServerMonitorPanel {
                             })),
                     )
                     .child(
+                        Button::new("mon-blocking")
+                            .small()
+                            .ghost()
+                            .label("Blocking only")
+                            .selected(only_blocking)
+                            .tooltip("Show only sessions that hold up others or wait on a lock")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.only_blocking = !this.only_blocking;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         div()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{count} active entries")),
+                            .text_color(if waiting > 0 {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if waiting > 0 {
+                                format!("{count} sessions · {waiting} waiting on locks")
+                            } else {
+                                format!("{count} sessions")
+                            }),
                     )
                     .child(div().flex_1())
                     .child(
@@ -364,6 +447,16 @@ impl Render for ServerMonitorPanel {
                             .on_click(cx.listener(|this, _, window, cx| this.backup(window, cx))),
                     ),
             )
+            .when_some(self.blocking_note.clone(), |this, note| {
+                this.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(note),
+                )
+            })
             .when_some(self.error.clone(), |this, err| {
                 this.child(
                     div()
@@ -399,7 +492,23 @@ impl Render for ServerMonitorPanel {
                     .id("monitor-rows")
                     .flex_1()
                     .overflow_scroll()
-                    .children(self.processes.iter().enumerate().map(|(ix, p)| {
+                    .when(rows.is_empty() && !self.loading, |this| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if only_blocking {
+                                    "No session is blocking another one."
+                                } else {
+                                    "No other sessions."
+                                }),
+                        )
+                    })
+                    .children(rows.iter().map(|r| {
+                        let ix = r.index;
+                        let p = &self.processes[ix];
                         let pid = parse_process_id(&p.id).ok();
                         let (p_cancel, p_kill) = (p.clone(), p.clone());
                         let cancel_sql = pid.and_then(|id| kill_query_sql(kind, id));
@@ -412,7 +521,19 @@ impl Render for ServerMonitorPanel {
                             .border_color(theme.border)
                             .text_xs()
                             .items_center()
-                            .child(div().w(px(70.)).truncate().child(p.id.clone()))
+                            .when(r.blocking_count > 0, |row| {
+                                row.bg(theme.danger.opacity(0.08))
+                            })
+                            .child(
+                                h_flex()
+                                    .w(px(70.))
+                                    .pl(px(10. * r.depth.min(6) as f32))
+                                    .child(div().truncate().child(if r.depth > 0 {
+                                        format!("└ {}", p.id)
+                                    } else {
+                                        p.id.clone()
+                                    })),
+                            )
                             .child(div().w(px(100.)).truncate().child(p.user.clone()))
                             .child(
                                 div()
@@ -423,11 +544,48 @@ impl Render for ServerMonitorPanel {
                             .child(div().w(px(90.)).truncate().child(p.state.clone()))
                             .child(div().w(px(60.)).child(p.time_sec.to_string()))
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
-                                    .font_family("monospace")
-                                    .truncate()
-                                    .child(p.info.split_whitespace().collect::<Vec<_>>().join(" ")),
+                                    .min_w_0()
+                                    .gap_1()
+                                    .when(r.blocking_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(theme.danger)
+                                                .text_color(theme.background)
+                                                .child(format!("blocks {}", r.blocking_count)),
+                                        )
+                                    })
+                                    .when(!r.blocked_by.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(theme.warning)
+                                                .text_color(theme.warning)
+                                                .child(format!(
+                                                    "waits for {}",
+                                                    r.blocked_by.join(", ")
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .truncate()
+                                            .child(
+                                                p.info
+                                                    .split_whitespace()
+                                                    .collect::<Vec<_>>()
+                                                    .join(" "),
+                                            ),
+                                    ),
                             )
                             .when(can_kill, |this| {
                                 this.child(
@@ -437,7 +595,7 @@ impl Render for ServerMonitorPanel {
                                         .when_some(cancel_sql, |row, sql| {
                                             row.child(
                                                 Button::new(("cancel-q", ix))
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .label("Cancel")
                                                     .on_click(cx.listener(
@@ -456,7 +614,7 @@ impl Render for ServerMonitorPanel {
                                         .when_some(kill_sql, |row, sql| {
                                             row.child(
                                                 Button::new(("kill-c", ix))
-                                                    .xsmall()
+                                                    .small()
                                                     .ghost()
                                                     .label("Kill")
                                                     .on_click(cx.listener(

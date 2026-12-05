@@ -37,10 +37,14 @@ pub enum FilterOp {
     GreaterOrEqual,
     IsNull,
     IsNotNull,
+    /// JSON has the path (`a.b.0`), or holds a value there (`a.b = x`).
+    JsonPath,
+    /// Array (PostgreSQL or JSON) has this element.
+    HasItem,
 }
 
 impl FilterOp {
-    pub const ALL: [FilterOp; 12] = [
+    pub const ALL: [FilterOp; 14] = [
         FilterOp::Contains,
         FilterOp::NotContains,
         FilterOp::Equals,
@@ -53,6 +57,8 @@ impl FilterOp {
         FilterOp::GreaterOrEqual,
         FilterOp::IsNull,
         FilterOp::IsNotNull,
+        FilterOp::JsonPath,
+        FilterOp::HasItem,
     ];
 
     /// Whether the operator compares against a typed value.
@@ -74,6 +80,8 @@ impl FilterOp {
             FilterOp::GreaterOrEqual => "≥",
             FilterOp::IsNull => "is NULL",
             FilterOp::IsNotNull => "is not NULL",
+            FilterOp::JsonPath => "JSON path (a.b = x)",
+            FilterOp::HasItem => "array has item",
         }
     }
 }
@@ -82,6 +90,65 @@ impl std::fmt::Display for FilterOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.symbol())
     }
+}
+
+/// The structured form of a cell: JSON as is, a PostgreSQL array literal
+/// as a JSON array.
+fn structured(v: &Value) -> Option<serde_json::Value> {
+    match v {
+        Value::Json(j) => serde_json::from_str(j).ok(),
+        Value::Text(t) => tabula_core::structured::parse_pg_array(t).or_else(|| {
+            serde_json::from_str(t)
+                .ok()
+                .filter(|j: &serde_json::Value| !j.is_string())
+        }),
+        _ => None,
+    }
+}
+
+/// Text of a JSON scalar as compared by the filters (strings unquoted).
+fn scalar_text(j: &serde_json::Value) -> String {
+    match j {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn json_path_matches(v: &Value, filter: &str) -> bool {
+    let (path, wanted) = tabula_sql::split_json_filter(filter);
+    let Some(mut node) = structured(v) else {
+        return false;
+    };
+    for seg in &path {
+        node = match node {
+            serde_json::Value::Object(mut map) => match map.remove(seg) {
+                Some(n) => n,
+                None => return false,
+            },
+            serde_json::Value::Array(mut items) => match seg.parse::<usize>() {
+                Ok(i) if i < items.len() => items.swap_remove(i),
+                _ => return false,
+            },
+            _ => return false,
+        };
+    }
+    match wanted {
+        None => !node.is_null(),
+        Some(w) => scalar_text(&node).eq_ignore_ascii_case(&w),
+    }
+}
+
+fn has_item(v: &Value, needle: &str) -> bool {
+    fn walk(j: &serde_json::Value, needle: &str) -> bool {
+        match j {
+            serde_json::Value::Array(items) => items.iter().any(|i| match i {
+                serde_json::Value::Array(_) => walk(i, needle),
+                other => scalar_text(other).eq_ignore_ascii_case(needle),
+            }),
+            _ => false,
+        }
+    }
+    structured(v).is_some_and(|j| walk(&j, needle.trim()))
 }
 
 /// A filter set on one column.
@@ -107,6 +174,11 @@ impl ColumnFilter {
                     _ if is_null => return false,
                     _ => {}
                 }
+                match op {
+                    FilterOp::JsonPath => return json_path_matches(v, value),
+                    FilterOp::HasItem => return has_item(v, value),
+                    _ => {}
+                }
                 let text = v.display().to_lowercase();
                 let needle = value.to_lowercase();
                 let ordering = || match (number_of(v), needle.trim().parse::<f64>()) {
@@ -124,7 +196,10 @@ impl ColumnFilter {
                     FilterOp::LessOrEqual => ordering() != Ordering::Greater,
                     FilterOp::Greater => ordering() == Ordering::Greater,
                     FilterOp::GreaterOrEqual => ordering() != Ordering::Less,
-                    FilterOp::IsNull | FilterOp::IsNotNull => unreachable!(),
+                    FilterOp::IsNull
+                    | FilterOp::IsNotNull
+                    | FilterOp::JsonPath
+                    | FilterOp::HasItem => unreachable!(),
                 }
             }
         }
@@ -368,13 +443,12 @@ impl ResultData {
     /// Estimate a column width from its header and the first rows.
     pub fn estimate_width(&self, col_ix: usize) -> f32 {
         const CHAR: f32 = 7.5;
-        // The header also holds the filter and sort buttons.
-        const HEADER_BUTTONS: f32 = 56.;
-        let header = (self.columns[col_ix].name.chars().count()
-            + self.columns[col_ix].type_name.len()
-            + 1) as f32
-            * CHAR
-            + HEADER_BUTTONS;
+        // The header holds the name (bold) over the type, a key icon and the
+        // filter and sort buttons: the name must fit, the type may truncate.
+        const HEADER_BUTTONS: f32 = 84.;
+        let name = self.columns[col_ix].name.chars().count() as f32 * (CHAR + 0.8);
+        let kind = (self.columns[col_ix].type_name.chars().count() as f32 * 6.0).min(160.);
+        let header = name.max(kind) + HEADER_BUTTONS;
         let widest = (0..self.len.min(100))
             .map(|ix| self.row(ix)[col_ix].display().chars().count())
             .max()
@@ -637,5 +711,28 @@ mod tests {
             compare(&Value::Float(-1.0), &Value::Decimal("0".into())),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn json_and_array_filters() {
+        let doc = Value::Json(r#"{"stats":{"likes":[1,2]},"lang":"vi"}"#.into());
+        let path = |f: &str| ColumnFilter::Condition {
+            op: FilterOp::JsonPath,
+            value: f.into(),
+        };
+        let item = |f: &str| ColumnFilter::Condition {
+            op: FilterOp::HasItem,
+            value: f.into(),
+        };
+        assert!(path("stats.likes.1").matches(&doc));
+        assert!(path("lang = VI").matches(&doc));
+        assert!(!path("lang = en").matches(&doc));
+        assert!(!path("missing").matches(&doc));
+        let arr = Value::Text(r#"{news,"hot topic"}"#.into());
+        assert!(item("hot topic").matches(&arr));
+        assert!(!item("cold").matches(&arr));
+        assert!(item("3").matches(&Value::Text("{{1,2},{3,4}}".into())));
+        assert!(item("2").matches(&Value::Json("[1, 2]".into())));
+        assert!(!item("x").matches(&Value::Text("plain".into())));
     }
 }

@@ -85,7 +85,7 @@ Would love feedback from folks who live in psql/DBeaver/DataGrip/TablePlus every
 
 **Tweet 3:**
 > Install in one command on macOS/Linux (or grab Windows `.exe` / `.zip` on GitHub Releases):
-> `curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/main/scripts/install.sh | sh`
+> `curl -fsSL https://raw.githubusercontent.com/tyha2404/tabula/master/scripts/install.sh | sh`
 >
 > Stars & feedback on what DB/feature to prioritize next are hugely appreciated!
 

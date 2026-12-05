@@ -76,6 +76,132 @@ pub fn list_processes_sql(kind: DriverKind) -> &'static str {
     }
 }
 
+/// Who waits for whom: rows of `(waiting_id, blocking_id)`, both as text.
+///
+/// * PostgreSQL: `pg_blocking_pids()` (row locks, table locks, and the lock
+///   queue behind a waiting `ALTER TABLE`).
+/// * MySQL 8 / MariaDB with the `sys` schema: InnoDB row-lock waits and
+///   metadata-lock waits (what `ALTER TABLE` queues on). Without `sys` or the
+///   privileges, the query fails and the monitor just shows no tree.
+pub fn blocking_pairs_sql(kind: DriverKind) -> Option<&'static str> {
+    match kind {
+        DriverKind::Postgres => Some(
+            "SELECT pid::text AS waiting, unnest(pg_blocking_pids(pid))::text AS blocking \
+             FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0",
+        ),
+        DriverKind::MySql => Some(
+            "SELECT CAST(waiting_pid AS CHAR) AS waiting, CAST(blocking_pid AS CHAR) AS blocking \
+             FROM sys.innodb_lock_waits \
+             UNION \
+             SELECT CAST(waiting_pid AS CHAR), CAST(blocking_pid AS CHAR) \
+             FROM sys.schema_table_lock_waits",
+        ),
+        DriverKind::Sqlite => None,
+    }
+}
+
+/// One line of the blocking view: a process, how deep in a chain it sits,
+/// and how many sessions wait on it directly or indirectly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingRow {
+    /// Index into the process list.
+    pub index: usize,
+    /// 0 for a head blocker or an unrelated session; 1 for a session it
+    /// blocks directly, and so on.
+    pub depth: usize,
+    /// Ids this session waits for.
+    pub blocked_by: Vec<String>,
+    /// Sessions waiting behind this one, directly or not.
+    pub blocking_count: usize,
+}
+
+/// Order `processes` as a blocking tree: each head blocker (blocks others,
+/// waits for nobody) first with the sessions queued behind it indented
+/// below, then the remaining sessions in their original order. A wait cycle
+/// (deadlock) has no head, so its first member is shown as one.
+pub fn blocking_tree(processes: &[ProcessInfo], pairs: &[(String, String)]) -> Vec<BlockingRow> {
+    use std::collections::{HashMap, HashSet};
+
+    let ix_of: HashMap<&str, usize> = processes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.as_str(), i))
+        .collect();
+    let mut waits_for: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut blocks: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (waiting, blocking) in pairs {
+        let (Some(&w), Some(&b)) = (ix_of.get(waiting.as_str()), ix_of.get(blocking.as_str()))
+        else {
+            continue;
+        };
+        if w == b {
+            continue;
+        }
+        let list = waits_for.entry(w).or_default();
+        if !list.contains(blocking) {
+            list.push(blocking.clone());
+            blocks.entry(b).or_default().push(w);
+        }
+    }
+    for children in blocks.values_mut() {
+        children.sort_unstable();
+    }
+
+    fn reach(start: usize, blocks: &HashMap<usize, Vec<usize>>) -> usize {
+        let mut seen = HashSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(n) = stack.pop() {
+            for &c in blocks.get(&n).into_iter().flatten() {
+                if seen.insert(c) {
+                    stack.push(c);
+                }
+            }
+        }
+        seen.len() - 1
+    }
+
+    let mut out = Vec::with_capacity(processes.len());
+    let mut placed = vec![false; processes.len()];
+    let visit = |root: usize, out: &mut Vec<BlockingRow>, placed: &mut [bool]| {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((n, depth)) = stack.pop() {
+            if placed[n] {
+                continue;
+            }
+            placed[n] = true;
+            out.push(BlockingRow {
+                index: n,
+                depth,
+                blocked_by: waits_for.get(&n).cloned().unwrap_or_default(),
+                blocking_count: reach(n, &blocks),
+            });
+            for &c in blocks.get(&n).into_iter().flatten().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+    };
+    // Head blockers, most sessions queued behind them first.
+    let mut heads: Vec<usize> = (0..processes.len())
+        .filter(|i| blocks.contains_key(i) && !waits_for.contains_key(i))
+        .collect();
+    heads.sort_by_key(|&i| (std::cmp::Reverse(reach(i, &blocks)), i));
+    for h in heads {
+        visit(h, &mut out, &mut placed);
+    }
+    // Cycles (deadlocks) have no head.
+    for i in 0..processes.len() {
+        if !placed[i] && blocks.contains_key(&i) {
+            visit(i, &mut out, &mut placed);
+        }
+    }
+    for i in 0..processes.len() {
+        if !placed[i] {
+            visit(i, &mut out, &mut placed);
+        }
+    }
+    out
+}
+
 /// Parse a process id shown by [`list_processes_sql`]: ASCII digits only
 /// (surrounding whitespace allowed), so it can never smuggle SQL into a kill
 /// statement.
@@ -245,6 +371,54 @@ fn sqlite_shell_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proc(id: &str) -> ProcessInfo {
+        ProcessInfo {
+            id: id.into(),
+            user: String::new(),
+            host: String::new(),
+            db: None,
+            state: String::new(),
+            time_sec: 0,
+            info: String::new(),
+        }
+    }
+
+    fn pair(w: &str, b: &str) -> (String, String) {
+        (w.into(), b.into())
+    }
+
+    #[test]
+    fn blocking_tree_puts_head_blocker_first() {
+        // 30 holds a lock; ALTER (20) waits on it; 10 and 40 queue behind 20.
+        let ps: Vec<_> = ["10", "20", "30", "40", "50"].map(proc).into();
+        let pairs = [pair("20", "30"), pair("10", "20"), pair("40", "20")];
+        let tree = blocking_tree(&ps, &pairs);
+        let order: Vec<(&str, usize, usize)> = tree
+            .iter()
+            .map(|r| (ps[r.index].id.as_str(), r.depth, r.blocking_count))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("30", 0, 3),
+                ("20", 1, 2),
+                ("10", 2, 0),
+                ("40", 2, 0),
+                ("50", 0, 0)
+            ]
+        );
+        assert_eq!(tree[1].blocked_by, ["30"]);
+    }
+
+    #[test]
+    fn blocking_tree_survives_a_deadlock_and_unknown_ids() {
+        let ps: Vec<_> = ["1", "2"].map(proc).into();
+        let tree = blocking_tree(&ps, &[pair("1", "2"), pair("2", "1"), pair("9", "1")]);
+        assert_eq!(tree.len(), 2);
+        assert_eq!((tree[0].index, tree[0].depth), (0, 0));
+        assert_eq!((tree[1].index, tree[1].depth), (1, 1));
+    }
 
     fn config(url: &str) -> ConnectionConfig {
         ConnectionConfig::from_url(url).unwrap()

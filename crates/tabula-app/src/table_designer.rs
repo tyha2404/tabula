@@ -7,6 +7,7 @@
 //! runs those statements in one transaction where DDL is transactional
 //! (PostgreSQL, SQLite) and one by one on MySQL.
 
+use crate::pick;
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName;
@@ -452,8 +453,8 @@ impl Section {
         match self {
             Section::Columns => &[
                 ("name", Some(150.)),
-                ("type", Some(140.)),
-                ("default", Some(140.)),
+                ("type", Some(170.)),
+                ("default", Some(170.)),
                 ("comment", None),
             ],
             Section::Indexes => &[("name (optional)", Some(200.)), ("columns: a, b", None)],
@@ -928,26 +929,42 @@ impl TableDesigner {
             } else {
                 28.
             })));
+        let dialect = self.dialect();
         let rows = self.rows(section).iter().enumerate().map(|(r_ix, row)| {
             let id = s_ix * 10_000 + r_ix;
             h_flex()
                 .gap_2()
-                .children(
-                    row.inputs
-                        .iter()
-                        .zip(section.inputs())
-                        .map(|(input, (_, width))| {
-                            let field = Input::new(input).small();
-                            match width {
-                                Some(w) => div().w(px(*w)).child(field),
-                                None => div().flex_1().child(field),
-                            }
-                        }),
-                )
+                .children(row.inputs.iter().zip(section.inputs()).enumerate().map(
+                    |(i_ix, (input, (_, width)))| {
+                        let field = Input::new(input).small();
+                        let cell = match width {
+                            Some(w) => div().w(px(*w)),
+                            None => div().flex_1(),
+                        };
+                        // Column type and default: pick a common one or type any.
+                        let source = (section == Section::Columns)
+                            .then(|| match i_ix {
+                                1 => Some(("Pick a type", pick::column_types(dialect))),
+                                2 => Some(("Pick a default", pick::column_defaults(dialect))),
+                                _ => None,
+                            })
+                            .flatten();
+                        match source {
+                            Some((tooltip, source)) => cell.child(pick::input(
+                                ("designer-pick", id * 10 + i_ix),
+                                input,
+                                tooltip,
+                                source,
+                            )),
+                            None => cell.child(field),
+                        }
+                    },
+                ))
                 .children(row.flags.iter().enumerate().map(|(f_ix, checked)| {
                     let checked = *checked;
                     div().w(px(64.)).child(
                         Checkbox::new(("designer-flag", id * 10 + f_ix))
+                            .small()
                             .checked(checked)
                             .on_click(cx.listener(move |this, value: &bool, window, cx| {
                                 if let Some(row) = this.rows_mut(section).get_mut(r_ix) {
@@ -1000,7 +1017,7 @@ impl TableDesigner {
                     .child(div().text_sm().font_semibold().child(section.title()))
                     .child(
                         Button::new(("designer-add", s_ix))
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Plus)
                             .label("Add")
@@ -1138,7 +1155,7 @@ impl Render for TableDesigner {
                             .child(div().flex_1())
                             .child(
                                 Button::new("designer-copy")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::Copy)
                                     .label("Copy")
@@ -1149,7 +1166,7 @@ impl Render for TableDesigner {
                             )
                             .child(
                                 Button::new("designer-console")
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .icon(IconName::SquareTerminal)
                                     .label("Open in console")
