@@ -48,19 +48,28 @@ jobs:
             dist/*.deb
 
   macos:
-    runs-on: macos-14
-    env:
-      # `secrets` cannot be used in a step's `if:`; expose whether they exist.
-      HAS_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # `secrets` is not allowed in `if:` or job-level `env`; detect it in a step.
+      - name: Check for signing secrets
+        id: signing
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -n "$P12" ] && [ -n "$IDENTITY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Install icon rendering tool
         run: brew install librsvg
       - name: Add Rust targets for Universal Binary
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Import Apple signing certificate and notarization key
-        if: env.HAS_SIGNING == 'true'
+        if: steps.signing.outputs.enabled == 'true'
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -142,7 +151,7 @@ jobs:
 
   release:
     needs: [linux, macos, windows]
-    if: always() && needs.linux.result == 'success' && startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
